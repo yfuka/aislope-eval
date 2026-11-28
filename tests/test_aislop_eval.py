@@ -531,3 +531,270 @@ def test_gui_model_selector_and_inference_param_helpers() -> None:
     assert jc2 is not None
     assert jc2.model == "gpt-6.2-astra"
     assert jc2.temperature is None
+
+    # OpenRouter judge dropdown & config
+    or_opts = _get_judge_model_dropdown_options("openrouter")
+    assert "openai/gpt-6.1-terra" in or_opts
+    assert _CUSTOM_MODEL_KEY in or_opts
+    jc_or = _build_judge_config("openrouter", "openai/gpt-6.1-terra", "", default_p)
+    assert jc_or is not None
+    assert jc_or.provider == "openrouter"
+    assert jc_or.model == "openai/gpt-6.1-terra"
+
+
+def test_openrouter_first_class_provider_and_slug_shorthand(tmp_path: Path, monkeypatch) -> None:
+    import httpx
+    import pytest
+    from aislop_eval.llm.providers import (
+        OPENROUTER_DEFAULT_BASE_URL,
+        build_api_request,
+        generate_text_from_api,
+        get_provider_status,
+        is_provider_configured,
+    )
+
+    for key in (
+        "OPENAI_API_KEY",
+        "OPENAI_BASE_URL",
+        "OPENROUTER_API_KEY",
+        "OPENROUTER_BASE_URL",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.chdir(tmp_path)
+
+    # 1. Dedicated OPENROUTER_API_KEY coexists cleanly with OpenAI direct
+    (tmp_path / ".env").write_text(
+        "OPENAI_API_KEY=sk-openai-direct\nOPENROUTER_API_KEY=sk-or-v1-dedicated\n",
+        encoding="utf-8",
+    )
+
+    cfg_explicit = ModelEndpointConfig.from_target_spec("openrouter:openai/gpt-6.1-terra")
+    cfg_alias = ModelEndpointConfig.from_target_spec("or:anthropic/claude-sonnet-5-5")
+    cfg_slug = ModelEndpointConfig.from_target_spec("openai/gpt-6.1-terra=Terra")
+    cfg_slug_variant = ModelEndpointConfig.from_target_spec("meta-llama/llama-4-maverick:free")
+    cfg_openai = ModelEndpointConfig.from_target_spec("openai:gpt-6.2-sol")
+
+    req_explicit = build_api_request("Hello", cfg_explicit)
+    assert req_explicit.provider == "openrouter"
+    assert req_explicit.model == "openai/gpt-6.1-terra"
+    assert req_explicit.url == f"{OPENROUTER_DEFAULT_BASE_URL}/chat/completions"
+    assert req_explicit.headers["Authorization"] == "Bearer sk-or-v1-dedicated"
+    assert req_explicit.headers["X-Title"] == "aislop-eval"
+
+    req_alias = build_api_request("Hello", cfg_alias)
+    assert req_alias.provider == "openrouter"
+    assert req_alias.model == "anthropic/claude-sonnet-5-5"
+
+    req_slug = build_api_request("Hello", cfg_slug)
+    assert req_slug.provider == "openrouter"
+    assert req_slug.model == "openai/gpt-6.1-terra"
+    assert req_slug.label == "Terra"
+
+    req_variant = build_api_request("Hello", cfg_slug_variant)
+    assert req_variant.provider == "openrouter"
+    assert req_variant.model == "meta-llama/llama-4-maverick:free"
+
+    req_oai = build_api_request("Hello", cfg_openai)
+    assert req_oai.provider == "openai"
+    assert req_oai.url == "https://api.openai.com/v1/chat/completions"
+    assert req_oai.headers["Authorization"] == "Bearer sk-openai-direct"
+
+    # Invalid specs still fail with informative message
+    with pytest.raises(ValueError, match="openrouter:openai/gpt-6.1-terra"):
+        ModelEndpointConfig.from_target_spec("gpt-6.1-terra")
+    with pytest.raises(ValueError):
+        ModelEndpointConfig.from_target_spec("https://openrouter.ai/api/v1")
+
+    # 2. Legacy OPENAI_BASE_URL=openrouter.ai + OPENAI_API_KEY fallback works seamlessly
+    (tmp_path / ".env").write_text(
+        "OPENAI_API_KEY=sk-or-v1-legacy\nOPENAI_BASE_URL=https://openrouter.ai/api/v1\n",
+        encoding="utf-8",
+    )
+    st_or = get_provider_status("openrouter")
+    assert st_or.configured is True
+    assert st_or.via_openrouter_fallback is True
+    assert st_or.endpoint_host == "openrouter.ai"
+
+    req_legacy_slug = build_api_request(
+        "Hello",
+        ModelEndpointConfig.from_target_spec("openai/gpt-6.1-terra"),
+    )
+    assert req_legacy_slug.provider == "openrouter"
+    assert req_legacy_slug.url == "https://openrouter.ai/api/v1/chat/completions"
+    assert req_legacy_slug.headers["Authorization"] == "Bearer sk-or-v1-legacy"
+
+    # 3. Setting OpenRouter base URL WITHOUT an API key must NOT count as configured
+    (tmp_path / ".env").write_text(
+        "OPENAI_BASE_URL=https://openrouter.ai/api/v1\n",
+        encoding="utf-8",
+    )
+    assert is_provider_configured("openai") is False
+    assert is_provider_configured("openrouter") is False
+
+    # 4. OpenRouter generate_text_from_api parses choices & usage
+    (tmp_path / ".env").write_text("OPENROUTER_API_KEY=sk-or-v1-test\n", encoding="utf-8")
+
+    class FakeResp:
+        status_code = 200
+        is_error = False
+
+        def json(self):
+            return {
+                "choices": [{"message": {"content": "自然な日本語の応答です。"}}],
+                "usage": {"total_tokens": 32},
+            }
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def post(self, *args, **kwargs):
+            return FakeResp()
+
+    monkeypatch.setattr(httpx, "Client", FakeClient)
+    res = generate_text_from_api(
+        "テスト",
+        ModelEndpointConfig.from_target_spec("openai/gpt-6.1-terra"),
+    )
+    assert res.provider == "openrouter"
+    assert res.model == "openai/gpt-6.1-terra"
+    assert res.text == "自然な日本語の応答です。"
+    assert res.usage == {"total_tokens": 32}
+
+
+def test_dotenv_live_sync_shadow_detection_and_override(tmp_path: Path, monkeypatch) -> None:
+    from aislop_eval.llm.providers import (
+        ensure_dotenv_loaded,
+        get_env_diagnostics,
+        get_provider_status,
+        reload_dotenv,
+        resolve_api_key,
+        resolve_base_url,
+    )
+
+    for key in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENROUTER_API_KEY"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.chdir(tmp_path)
+
+    # 1. UTF-8 BOM & live editing without process restart (including same-length updates & removals)
+    env_file = tmp_path / ".env"
+    env_file.write_bytes(
+        "\ufeffOPENAI_API_KEY=sk-key-1111\nOPENAI_BASE_URL=https://openrouter.ai/api/v1\n".encode("utf-8")
+    )
+    assert resolve_api_key("openai") == "sk-key-1111"
+    assert resolve_base_url("openai") == "https://openrouter.ai/api/v1"
+
+    # Edit key (same length) and comment out OPENAI_BASE_URL -> reflected live
+    env_file.write_text(
+        "OPENAI_API_KEY=sk-key-2222\n# OPENAI_BASE_URL=https://openrouter.ai/api/v1\n",
+        encoding="utf-8",
+    )
+    assert resolve_api_key("openai") == "sk-key-2222"
+    assert resolve_base_url("openai") is None
+
+    # 2. Detect sk-or- key mistakenly placed in OPENAI_API_KEY without OPENAI_BASE_URL
+    env_file.write_text("OPENAI_API_KEY=sk-or-v1-wrongplace\n", encoding="utf-8")
+    st_oai = get_provider_status("openai")
+    assert any("OPENROUTER_API_KEY" in w for w in st_oai.warnings)
+
+    # 3. External shell env var takes precedence by default, is reported, and can be overridden
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-from-shell-9999")
+    env_file.write_text("OPENAI_API_KEY=sk-from-dotenv-1234\n", encoding="utf-8")
+    ensure_dotenv_loaded()
+    assert resolve_api_key("openai") == "sk-from-shell-9999"
+
+    diag = get_env_diagnostics()
+    assert len(diag["shadowed_vars"]) == 1
+    assert diag["shadowed_vars"][0]["key"] == "OPENAI_API_KEY"
+    # Secret must be masked in diagnostics preview
+    assert "shell-9999" not in diag["shadowed_vars"][0]["shell_preview"]
+    assert diag["shadowed_vars"][0]["shell_preview"].endswith("9999")
+
+    reload_res = reload_dotenv(override_shell=True)
+    assert "OPENAI_API_KEY" in reload_res["updated"]
+    assert resolve_api_key("openai") == "sk-from-dotenv-1234"
+    assert get_env_diagnostics()["shadowed_vars"] == []
+
+
+def test_api_error_includes_sanitized_endpoint_url_and_hint(tmp_path: Path, monkeypatch) -> None:
+    import httpx
+    import pytest
+    from aislop_eval.llm.providers import _raise_for_status_with_detail
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-or-v1-mistake")
+
+    # Gemini URL with ?key=... must NOT leak the API key in error text
+    req_gem = httpx.Request(
+        "POST",
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-neon:generateContent?key=SECRET_KEY",
+    )
+    resp_gem = httpx.Response(403, request=req_gem, json={"error": {"message": "API key invalid"}})
+    with pytest.raises(httpx.HTTPStatusError) as exc_gem:
+        _raise_for_status_with_detail(resp_gem, "gemini", "gemini-4-neon")
+    assert "SECRET_KEY" not in str(exc_gem.value)
+    assert "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-neon:generateContent" in str(exc_gem.value)
+
+    # OpenAI 401 with sk-or- key gives actionable OpenRouter hint
+    req_oai = httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
+    resp_oai = httpx.Response(401, request=req_oai, json={"error": {"message": "Incorrect API key"}})
+    with pytest.raises(httpx.HTTPStatusError) as exc_oai:
+        _raise_for_status_with_detail(resp_oai, "openai", "gpt-6.1-terra")
+    assert "https://api.openai.com/v1/chat/completions" in str(exc_oai.value)
+    assert "OPENROUTER_API_KEY" in str(exc_oai.value)
+
+
+def test_gui_target_preview_and_scoped_custom_base_url() -> None:
+    import pytest
+    from aislop_eval.cli import build_parser
+    from aislop_eval.web.app import _build_target_configs, _preview_target_spec_badge
+
+    # Preview badge recognizes bare OpenRouter slug and flags invalid syntax
+    disp, col, ok = _preview_target_spec_badge("openai/gpt-6.1-terra")
+    assert ok is True
+    assert disp == "openrouter:openai/gpt-6.1-terra"
+    assert col == "violet"
+
+    bad_disp, bad_col, bad_ok = _preview_target_spec_badge("gpt-6.1-terra")
+    assert bad_ok is False
+    assert bad_col == "red"
+    assert "形式エラー" in bad_disp
+
+    # Custom Base URL applies ONLY to custom specs when mixed with preset checkboxes
+    cfgs = _build_target_configs(
+        ["gemini:gemini-3.8-flash", "openrouter:openai/gpt-6.1-terra"],
+        "ollama:qwen2.5:7b",
+        custom_base_url="http://127.0.0.1:11435",
+    )
+    by_prov = {c.provider: c for c in cfgs}
+    assert by_prov["gemini"].base_url is None
+    assert by_prov["openrouter"].base_url is None
+    assert by_prov["ollama"].base_url == "http://127.0.0.1:11435"
+
+    # Single-provider presets allow custom Base URL
+    single_cfgs = _build_target_configs(
+        ["openai:gpt-6.2-sol"],
+        "",
+        custom_base_url="http://localhost:8000/v1",
+    )
+    assert single_cfgs[0].base_url == "http://localhost:8000/v1"
+
+    # Multi-provider presets with custom Base URL and no custom targets -> explicit error
+    with pytest.raises(ValueError, match="複数プロバイダ"):
+        _build_target_configs(
+            ["gemini:gemini-3.8-flash", "openai:gpt-6.2-sol"],
+            "",
+            custom_base_url="http://localhost:8000/v1",
+        )
+
+    # CLI accepts --judge openrouter and OpenRouter slug -m
+    parser = build_parser()
+    parsed = parser.parse_args(["run", "-m", "openai/gpt-6.1-terra", "--judge", "openrouter", "-p", "hi"])
+    assert parsed.target == ["openai/gpt-6.1-terra"]
+    assert parsed.judge == "openrouter"

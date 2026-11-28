@@ -68,11 +68,12 @@ uv run aislop-eval --help
 
 主な設定項目（[.env.example](./.env.example) 参照）：
 - `GEMINI_API_KEY`（または `GOOGLE_API_KEY`）
-- `OPENAI_API_KEY` / `OPENAI_BASE_URL`（OpenRouter・vLLM・LM Studio等の互換サーバー利用時）
+- `OPENAI_API_KEY` / `OPENAI_BASE_URL`（OpenAI本家、または vLLM・LM Studio 等の互換サーバー利用時）
 - `ANTHROPIC_API_KEY`
+- `OPENROUTER_API_KEY`（OpenRouter 経由で各社モデルを使う場合。`openrouter:openai/gpt-6.1-terra` またはスラッグそのまま `openai/gpt-6.1-terra` で指定でき、OpenAI本家と併用可能。従来の `OPENAI_BASE_URL=https://openrouter.ai/api/v1`＋`OPENAI_API_KEY` 構成も互換維持）
 - `OLLAMA_BASE_URL`（ローカルの既定値 `http://localhost:11434` から変更する場合のみ。APIキーは不要）
 
-※ OSやシェル側ですでに環境変数がエクスポートされている場合は、シェル側の値が優先されます。
+※ Web UI 起動中に `.env` を編集・保存した場合も再起動なしで差分が自動反映されます。OSやシェル側ですでに環境変数がエクスポートされている場合は既定でシェル側が優先されますが、Web UI 上で上書き状態を確認・`.env` 優先へ切り替えることもできます。
 
 > **補足**：Windowsのアプリケーション制御ポリシー（Smart App Control等）で `.venv` 内のスクリプト実行ラッパーがブロックされる環境では、`uv run python -m aislop_eval` で全OS共通動作します。
 
@@ -84,7 +85,8 @@ uv run aislop-eval --help
 
 ブラウザ上で **①テキスト診断、②A/B比較、③モデルAPI生成＆ベンチマーク、④重みシミュレーター付きリーダーボード、⑤評価データセット閲覧** が使えます。
 
-- **最新主要モデルのGUI選択**: Google (`Gemini 4 Carbon / Neon / Argon / Hydrogen`, `Gemini 3.8 / 3.6 Flash`, `Gemini 3.5 Flash-Lite`)、OpenAI (`GPT-6.2 Astra / Sol`, `GPT-6.1 Terra`, `GPT-6 Luna`)、Anthropic (`Claude Fable 5.2`, `Claude Opus / Sonnet / Haiku 5.5`) をチェックボックス／ドロップダウンから直接選択でき、Ollama や任意モデルIDの併用も可能です。
+- **最新主要モデルのGUI選択**: Google (`Gemini 4 Carbon / Neon / Argon / Hydrogen`, `Gemini 3.8 / 3.6 Flash`, `Gemini 3.5 Flash-Lite`)、OpenAI (`GPT-6.2 Astra / Sol`, `GPT-6.1 Terra`, `GPT-6 Luna`)、Anthropic (`Claude Fable 5.2`, `Claude Opus / Sonnet / Haiku 5.5`)、**OpenRouter** (`openai/gpt-6.2-sol`, `openai/gpt-6.1-terra`, `anthropic/claude-sonnet-5-5`, `google/gemini-4-neon` 等) をチェックボックス／ドロップダウンから直接選択でき、Ollama や任意モデルID（OpenRouterスラッグの直入力含む）の併用も可能です。
+- **接続先・`.env` 状態の可視化**: 各プロバイダカードに現在の接続先ホストと認証キーの読み込み元（`.env` / シェル環境変数）を表示し、`.env` 再読み込みやシェル上書きの検知に対応しています。
 - **推論パラメータの既定値維持＆カスタマイズ**: 推論パラメータ（`Reasoning / Thinking Effort`, `Temperature`, `Top-P`, `Top-K`, `Max Tokens`, `Seed`, `Penalty`, `System Prompt`, 追加JSON）は基本すべて **各モデルの既定値**（未送信）で動作し、必要な項目だけGUI・CLIから自由にカスタマイズできます。
 
 ```sh
@@ -101,6 +103,9 @@ uv run aislop-eval run -m gemini:gemini-3.8-flash -m openai:gpt-6.2-sol -m anthr
 
 # 推論パラメータをカスタマイズして実行する例
 uv run aislop-eval run -m gemini:gemini-4-neon --reasoning-effort medium --max-tokens 2048 --dataset ja-quick-6
+
+# OpenRouter 経由で評価する例（openrouter: プレフィックス、または vendor/model スラッグ直指定）
+uv run aislop-eval run -m openrouter:openai/gpt-6.1-terra -m anthropic/claude-sonnet-5-5 --dataset ja-quick-6
 
 # 日本語標準24問セットでローカルOllamaモデルを評価
 uv run aislop-eval run -m ollama:qwen2.5:7b --dataset ja-core-24

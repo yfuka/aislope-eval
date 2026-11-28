@@ -170,7 +170,7 @@ def evaluate_batch_records(
 def _add_judge_and_output_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--judge",
-        choices=["auto", "gemini", "openai", "anthropic", "ollama"],
+        choices=["auto", "gemini", "openai", "anthropic", "openrouter", "ollama"],
         default=None,
         help="オプションでLLM自動採点を有効化（中身の薄さ・直訳調・距離感も統合採点）",
     )
@@ -239,7 +239,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--target",
         action="append",
         required=True,
-        help="生成対象モデル（複数回指定可。例: gemini:gemini-3.8-flash, openai:gpt-6.2-sol, anthropic:claude-sonnet-5-5, ollama:qwen2.5:7b）",
+        help=(
+            "生成対象モデル（複数回指定可。例: gemini:gemini-3.8-flash, openai:gpt-6.2-sol, "
+            "anthropic:claude-sonnet-5-5, openrouter:openai/gpt-6.1-terra または openai/gpt-6.1-terra, "
+            "ollama:qwen2.5:7b）"
+        ),
     )
     p_run.add_argument(
         "-d",

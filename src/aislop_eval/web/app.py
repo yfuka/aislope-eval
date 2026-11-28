@@ -35,8 +35,11 @@ from aislop_eval.llm.providers import (
     PROVIDER_LABELS,
     ModelEndpointConfig,
     ProviderName,
+    get_env_diagnostics,
     get_provider_model_options,
+    get_provider_status,
     is_provider_configured,
+    reload_dotenv,
 )
 from aislop_eval.reporting.human_sheet import generate_blind_human_sheet
 from aislop_eval.reporting.markdown import (
@@ -81,6 +84,7 @@ _JUDGE_OPTIONS = {
     "gemini": "Google / Gemini API (GEMINI_API_KEY)",
     "openai": "OpenAI / 互換API (OPENAI_API_KEY)",
     "anthropic": "Anthropic / Claude API (ANTHROPIC_API_KEY)",
+    "openrouter": "OpenRouter (OPENROUTER_API_KEY)",
     "ollama": "Ollama ローカル (APIキー不要)",
 }
 
@@ -101,6 +105,7 @@ _PROVIDER_ACCENT: dict[str, tuple[str, str]] = {
     "gemini": ("border-blue-500", "blue"),
     "openai": ("border-emerald-500", "emerald"),
     "anthropic": ("border-amber-600", "amber"),
+    "openrouter": ("border-violet-500", "violet"),
 }
 
 _QUICK_PRESET_BALANCED: tuple[str, ...] = (
@@ -113,6 +118,12 @@ _QUICK_PRESET_FLAGSHIP: tuple[str, ...] = (
     "gemini:gemini-4-carbon",
     "openai:gpt-6.2-astra",
     "anthropic:claude-opus-5-5",
+)
+
+_QUICK_PRESET_OPENROUTER: tuple[str, ...] = (
+    "openrouter:openai/gpt-6.2-sol",
+    "openrouter:anthropic/claude-sonnet-5-5",
+    "openrouter:google/gemini-4-neon",
 )
 
 
@@ -205,17 +216,97 @@ def _format_inference_params_summary(params: dict[str, Any]) -> str:
     return ", ".join(active)
 
 
+def _split_custom_specs(custom_spec_text: str) -> list[str]:
+    specs: list[str] = []
+    for token in (custom_spec_text or "").replace("\n", ",").split(","):
+        cleaned = token.strip()
+        if cleaned and cleaned not in specs:
+            specs.append(cleaned)
+    return specs
+
+
 def _collect_target_specs(selected_presets: list[str], custom_spec_text: str) -> list[str]:
     specs: list[str] = []
     for sp in selected_presets:
         cleaned = sp.strip()
         if cleaned and cleaned not in specs:
             specs.append(cleaned)
-    for token in custom_spec_text.replace("\n", ",").split(","):
-        cleaned = token.strip()
-        if cleaned and cleaned not in specs:
+    for cleaned in _split_custom_specs(custom_spec_text):
+        if cleaned not in specs:
             specs.append(cleaned)
     return specs
+
+
+def _preview_target_spec_badge(spec: str) -> tuple[str, str, bool]:
+    """Parse a target spec for live UI preview; returns `(label, badge_color, is_valid)`."""
+    try:
+        cfg = ModelEndpointConfig.from_target_spec(spec)
+    except ValueError:
+        return (f"形式エラー: {spec}", "red", False)
+    prov = cfg.provider
+    model = cfg.model or (DEFAULT_MODELS[prov] if prov in DEFAULT_MODELS else "default")
+    display = f"{prov}:{model}"
+    if cfg.label:
+        display = f"{display} ({cfg.label})"
+    badge_col = _PROVIDER_ACCENT.get(prov, ("", "indigo"))[1]
+    return (display, badge_col, True)
+
+
+def _build_target_configs(
+    selected_presets: list[str],
+    custom_spec_text: str,
+    *,
+    custom_base_url: str | None = None,
+    inference_params: dict[str, Any] | None = None,
+) -> list[ModelEndpointConfig]:
+    """Build target endpoint configs while scoping `custom_base_url` safely.
+
+    When both preset checkboxes and custom targets are provided, `custom_base_url`
+    only applies to the custom targets so unrelated cloud presets are never redirected.
+    When only preset targets are checked, `custom_base_url` is allowed only if all
+    selected presets share a single provider.
+    """
+    preset_specs = _collect_target_specs(selected_presets, "")
+    custom_specs = [sp for sp in _split_custom_specs(custom_spec_text) if sp not in preset_specs]
+    all_specs = [*preset_specs, *custom_specs]
+    if not all_specs:
+        return []
+
+    cleaned_url = (custom_base_url or "").strip() or None
+    custom_set = set(custom_specs)
+    p = inference_params or {}
+
+    apply_url_to_presets = False
+    if cleaned_url and not custom_specs:
+        parsed_provs = {ModelEndpointConfig.from_target_spec(sp).provider for sp in preset_specs}
+        if len(parsed_provs) > 1:
+            raise ValueError(
+                "複数プロバイダを同時に選択している状態でカスタムBase URLを一括適用することはできません。"
+                "カスタムモデル指定欄にモデルを記入するか、単一プロバイダのみ選択してください。"
+            )
+        apply_url_to_presets = True
+
+    cfgs: list[ModelEndpointConfig] = []
+    for sp in all_specs:
+        sp_base_url = cleaned_url if (sp in custom_set or apply_url_to_presets) else None
+        cfgs.append(
+            ModelEndpointConfig.from_target_spec(
+                sp,
+                base_url=sp_base_url,
+                temperature=p.get("temperature"),
+                top_p=p.get("top_p"),
+                top_k=p.get("top_k"),
+                max_tokens=p.get("max_tokens"),
+                reasoning_effort=p.get("reasoning_effort"),
+                seed=p.get("seed"),
+                frequency_penalty=p.get("frequency_penalty"),
+                presence_penalty=p.get("presence_penalty"),
+                extra_params=p.get("extra_params"),
+                system_prompt=p.get("system_prompt") or "",
+                timeout_seconds=float(p.get("timeout_seconds") or 120.0),
+            )
+        )
+    return cfgs
 
 
 def _get_judge_model_dropdown_options(provider: str) -> dict[str, str]:
@@ -519,8 +610,10 @@ def _create_judge_selector(label: str = "オプションLLM採点") -> dict[str,
             ).classes("w-96")
             custom_inp = ui.input(
                 label="カスタム採点モデルID",
-                placeholder="例: gemini-4-neon / gpt-6.2-sol / claude-sonnet-5-5",
+                placeholder="例: openai/gpt-6.1-terra / gemini-4-neon / gpt-6.2-sol",
             ).classes("w-64")
+
+        endpoint_hint = ui.label("").classes("text-xs text-slate-500")
 
         params_box = ui.column().classes("w-full")
         with params_box:
@@ -537,6 +630,18 @@ def _create_judge_selector(label: str = "オプションLLM採点") -> dict[str,
         model_sel.set_visibility(is_active)
         params_box.set_visibility(is_active)
         custom_inp.set_visibility(is_active and model_sel.value == _CUSTOM_MODEL_KEY)
+        endpoint_hint.set_visibility(is_active)
+        if is_active and prov in MODEL_CATALOG:
+            st = get_provider_status(prov)  # type: ignore[arg-type]
+            if st.configured:
+                auth_txt = st.key_source or "カスタムURL"
+                endpoint_hint.text = f"接続先: {st.effective_base_url}（認証: {auth_txt}）"
+                endpoint_hint.classes(remove="text-amber-700", add="text-slate-500")
+            else:
+                endpoint_hint.text = f"⚠️ キー未設定（接続先既定: {st.effective_base_url}）— .env にAPIキーを設定してください"
+                endpoint_hint.classes(remove="text-slate-500", add="text-amber-700")
+        else:
+            endpoint_hint.text = ""
 
     def _on_provider_change(_: Any = None) -> None:
         prov = prov_sel.value
@@ -817,22 +922,38 @@ def create_web_app(leaderboard_path: str | Path = DEFAULT_LEADERBOARD_PATH) -> N
             # ==============================================================
             with ui.tab_panel(tab_run):
                 ui.label(
-                    "Google・OpenAI・Anthropic の最新主要モデル（またはカスタム／Ollamaモデル）を選んで課題文を生成し、"
+                    "Google・OpenAI・Anthropic・OpenRouter の主要モデル（またはカスタム／Ollamaモデル）を選んで課題文を生成し、"
                     "全基準の評価とリーダーボード記録を一括実行します。"
                 ).classes("text-sm text-gray-600 mb-2")
 
-                # --- 3-Provider Major Model Picker ---
-                default_selected = set(_default_selected_cloud_specs())
+                # --- Connection / .env Live Diagnostics Bar ---
+                env_status_box = ui.column().classes("w-full gap-1.5 mb-3")
+
+                # --- 4-Provider Major Model Picker ---
+                selected_preset_state: set[str] = set(_default_selected_cloud_specs())
                 model_checkboxes: dict[str, Any] = {}
+                provider_cards_box: Any = None
                 selected_summary_box: Any = None
                 r_custom_targets: Any = None
+
+                def _ordered_selected_presets() -> list[str]:
+                    ordered = [
+                        preset.spec
+                        for prov in CLOUD_PROVIDERS
+                        for preset in MODEL_CATALOG[prov]
+                        if preset.spec in selected_preset_state
+                    ]
+                    for sp in sorted(selected_preset_state):
+                        if sp not in ordered:
+                            ordered.append(sp)
+                    return ordered
 
                 def _refresh_selected_summary() -> None:
                     if selected_summary_box is None:
                         return
                     custom_val = r_custom_targets.value if r_custom_targets is not None else ""
                     chosen = _collect_target_specs(
-                        [sp for sp, cb in model_checkboxes.items() if cb.value],
+                        _ordered_selected_presets(),
                         custom_val or "",
                     )
                     selected_summary_box.clear()
@@ -844,15 +965,131 @@ def create_web_app(leaderboard_path: str | Path = DEFAULT_LEADERBOARD_PATH) -> N
                             )
                         else:
                             for sp in chosen:
-                                prov_key = sp.split(":", 1)[0].lower()
-                                badge_col = _PROVIDER_ACCENT.get(prov_key, ("", "indigo"))[1]
-                                ui.badge(sp, color=badge_col).props("outline")
+                                disp, badge_col, is_ok = _preview_target_spec_badge(sp)
+                                props = "outline" if is_ok else ""
+                                ui.badge(disp, color=badge_col).props(props)
+
+                def _on_checkbox_toggle(spec: str, checked: bool) -> None:
+                    if checked:
+                        selected_preset_state.add(spec)
+                    else:
+                        selected_preset_state.discard(spec)
+                    _refresh_selected_summary()
 
                 def _apply_preset_selection(specs_to_select: tuple[str, ...]) -> None:
-                    target_set = set(specs_to_select)
+                    selected_preset_state.clear()
+                    selected_preset_state.update(specs_to_select)
                     for sp, cb in model_checkboxes.items():
-                        cb.value = sp in target_set
+                        cb.value = sp in selected_preset_state
                     _refresh_selected_summary()
+
+                def _render_provider_cards(diag: dict[str, Any]) -> None:
+                    if provider_cards_box is None:
+                        return
+                    provider_cards_box.clear()
+                    model_checkboxes.clear()
+                    statuses = diag["providers"]
+                    with provider_cards_box:
+                        with ui.element("div").classes("w-full grid grid-cols-1 md:grid-cols-2 gap-3"):
+                            for prov in CLOUD_PROVIDERS:
+                                border_cls, _ = _PROVIDER_ACCENT[prov]
+                                st = statuses[prov]
+                                with ui.card().classes(f"w-full p-3 border-t-4 {border_cls} bg-white"):
+                                    with ui.row().classes("w-full items-center justify-between gap-2 mb-0.5"):
+                                        ui.label(PROVIDER_LABELS[prov]).classes("text-sm font-bold text-slate-800")
+                                        if st.configured and st.key_source:
+                                            ui.badge("設定済", color="green").props("dense")
+                                        elif st.configured:
+                                            ui.badge("カスタムURL設定済", color="teal").props("dense")
+                                        else:
+                                            ui.badge("キー未設定 (.env)", color="grey").props("dense outline")
+
+                                    conn_parts = [f"接続先: {st.endpoint_host}"]
+                                    if st.key_source:
+                                        conn_parts.append(st.key_source)
+                                    elif st.is_custom_base_url and st.base_url_source:
+                                        conn_parts.append(st.base_url_source)
+                                    ui.label(" / ".join(conn_parts)).classes(
+                                        "text-[11px] font-mono text-slate-500 mb-1.5 break-all"
+                                    )
+
+                                    for warn_msg in st.warnings:
+                                        ui.label(f"⚠️ {warn_msg}").classes(
+                                            "text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-1 mb-1.5"
+                                        )
+
+                                    with ui.column().classes("w-full gap-1"):
+                                        for preset in MODEL_CATALOG[prov]:
+                                            with ui.row().classes("w-full items-start gap-1 no-wrap py-0.5"):
+                                                cb = ui.checkbox(
+                                                    value=(preset.spec in selected_preset_state),
+                                                    on_change=lambda e, s=preset.spec: _on_checkbox_toggle(s, bool(e.value)),
+                                                ).props("dense")
+                                                model_checkboxes[preset.spec] = cb
+                                                with ui.column().classes("gap-0 flex-1 min-w-0"):
+                                                    with ui.row().classes("items-center gap-1.5 flex-wrap"):
+                                                        ui.label(preset.display_name).classes("text-xs font-semibold text-slate-800")
+                                                        ui.label(preset.model_id).classes("text-[11px] font-mono text-slate-400")
+                                                    ui.label(preset.description).classes("text-[11px] text-slate-500 leading-tight")
+
+                def _refresh_env_and_cards(*, notify_msg: str | None = None) -> None:
+                    diag = get_env_diagnostics()
+                    env_status_box.clear()
+                    with env_status_box:
+                        with ui.row().classes(
+                            "w-full items-center justify-between flex-wrap gap-2 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2"
+                        ):
+                            dotenv_badge_txt = (
+                                f".env 読み込み済（編集時は自動反映）: {Path(diag['dotenv_path']).name}"
+                                if diag["dotenv_exists"]
+                                else ".env 未検出（環境変数のみ参照）"
+                            )
+                            ui.label(f"🔑 {dotenv_badge_txt}").classes("text-xs text-slate-700")
+                            with ui.row().classes("gap-2"):
+                                ui.button(
+                                    "🔄 .env を再読み込み",
+                                    on_click=lambda: _on_reload_dotenv(override_shell=False),
+                                ).props("outline size=sm color=primary")
+
+                        shadowed = diag["shadowed_vars"]
+                        if shadowed:
+                            with ui.card().classes("w-full p-2.5 bg-amber-50 border border-amber-300 shadow-none"):
+                                with ui.row().classes("w-full items-center justify-between flex-wrap gap-2"):
+                                    with ui.column().classes("gap-0.5 flex-1"):
+                                        ui.label(
+                                            "⚠️ 既存のシェル環境変数が .env の設定を上書きしています（既定ではシェル側が優先されます）:"
+                                        ).classes("text-xs font-semibold text-amber-900")
+                                        for item in shadowed:
+                                            ui.label(
+                                                f"• {item['key']}: シェル={item['shell_preview']}  /  .env={item['dotenv_preview']}"
+                                            ).classes("text-[11px] font-mono text-amber-800")
+                                    ui.button(
+                                        ".env の値で上書き反映",
+                                        on_click=lambda: _on_reload_dotenv(override_shell=True),
+                                    ).props("unelevated size=sm color=amber-9")
+
+                    _render_provider_cards(diag)
+                    if notify_msg:
+                        ui.notify(notify_msg, type="info")
+
+                def _on_reload_dotenv(*, override_shell: bool) -> None:
+                    res = reload_dotenv(override_shell=override_shell)
+                    updated = res.get("updated") or []
+                    removed = res.get("removed") or []
+                    if override_shell:
+                        msg = (
+                            f".env の値で上書き反映しました（更新: {', '.join(updated)}）"
+                            if updated
+                            else ".env の内容と一致しています"
+                        )
+                    else:
+                        changes = [f"+{k}" for k in updated] + [f"-{k}" for k in removed]
+                        msg = (
+                            f".env を再読み込みしました（変更: {', '.join(changes)}）"
+                            if changes
+                            else ".env を再確認しました（差分なし）"
+                        )
+                    _refresh_env_and_cards(notify_msg=msg)
 
                 with ui.row().classes("w-full items-center justify-between flex-wrap gap-2 mb-2"):
                     ui.label("1. 生成対象モデルを選択（複数選択で横並び比較）").classes("text-sm font-bold text-slate-800")
@@ -866,48 +1103,29 @@ def create_web_app(leaderboard_path: str | Path = DEFAULT_LEADERBOARD_PATH) -> N
                             on_click=lambda: _apply_preset_selection(_QUICK_PRESET_FLAGSHIP),
                         ).props("outline size=sm color=indigo")
                         ui.button(
+                            "OpenRouter 3社比較セット",
+                            on_click=lambda: _apply_preset_selection(_QUICK_PRESET_OPENROUTER),
+                        ).props("outline size=sm color=purple")
+                        ui.button(
                             "選択を全解除",
                             on_click=lambda: _apply_preset_selection(()),
                         ).props("flat size=sm")
 
-                with ui.grid(columns=3).classes("w-full gap-3"):
-                    for prov in CLOUD_PROVIDERS:
-                        border_cls, badge_col = _PROVIDER_ACCENT[prov]
-                        configured = is_provider_configured(prov)
-                        with ui.card().classes(f"w-full p-3 border-t-4 {border_cls} bg-white"):
-                            with ui.row().classes("w-full items-center justify-between mb-1"):
-                                ui.label(PROVIDER_LABELS[prov]).classes("text-sm font-bold text-slate-800")
-                                if configured:
-                                    ui.badge("APIキー設定済", color="green").props("dense")
-                                else:
-                                    ui.badge("キー未設定 (.env)", color="grey").props("dense outline")
-
-                            with ui.column().classes("w-full gap-1"):
-                                for preset in MODEL_CATALOG[prov]:
-                                    with ui.row().classes("w-full items-start gap-1 no-wrap py-0.5"):
-                                        cb = ui.checkbox(
-                                            value=(preset.spec in default_selected),
-                                            on_change=lambda _: _refresh_selected_summary(),
-                                        ).props("dense")
-                                        model_checkboxes[preset.spec] = cb
-                                        with ui.column().classes("gap-0 flex-1 min-w-0"):
-                                            with ui.row().classes("items-center gap-1.5 flex-wrap"):
-                                                ui.label(preset.display_name).classes("text-xs font-semibold text-slate-800")
-                                                ui.label(preset.model_id).classes("text-[11px] font-mono text-slate-400")
-                                            ui.label(preset.description).classes("text-[11px] text-slate-500 leading-tight")
+                provider_cards_box = ui.column().classes("w-full")
+                _refresh_env_and_cards()
 
                 selected_summary_box = ui.row().classes("w-full items-center gap-2 flex-wrap mt-2 mb-1")
 
                 with ui.row().classes("w-full gap-4 items-end mt-1"):
                     r_custom_targets = ui.input(
-                        label="追加・カスタムモデル指定（任意：Ollama / 互換API / 任意ID・カンマ区切り）",
-                        placeholder="例: ollama:qwen2.5:7b, openai:custom-model=CustomLabel",
+                        label="追加・カスタムモデル指定（任意：OpenRouterスラッグ / Ollama / 任意ID・カンマ区切り）",
+                        placeholder="例: openai/gpt-6.1-terra, openrouter:anthropic/claude-sonnet-5-5, ollama:qwen2.5:7b",
                         on_change=lambda _: _refresh_selected_summary(),
                     ).classes("flex-1 min-w-72").props("outlined dense clearable")
                     r_baseurl = ui.input(
-                        label="カスタムBase URL（任意：Ollama / vLLM等）",
-                        placeholder="http://localhost:11434",
-                    ).classes("w-64").props("outlined dense clearable")
+                        label="カスタム欄の Base URL（任意：Ollama / vLLM 等）",
+                        placeholder="http://localhost:11434（カスタム欄に適用）",
+                    ).classes("w-72").props("outlined dense clearable")
 
                 _refresh_selected_summary()
 
@@ -946,8 +1164,10 @@ def create_web_app(leaderboard_path: str | Path = DEFAULT_LEADERBOARD_PATH) -> N
                 r_out_box = ui.column().classes("w-full gap-4 mt-2")
 
                 async def on_run_bench() -> None:
+                    _refresh_env_and_cards()
+                    selected_presets_list = _ordered_selected_presets()
                     specs = _collect_target_specs(
-                        [sp for sp, cb in model_checkboxes.items() if cb.value],
+                        selected_presets_list,
                         r_custom_targets.value or "",
                     )
                     if not specs:
@@ -956,33 +1176,21 @@ def create_web_app(leaderboard_path: str | Path = DEFAULT_LEADERBOARD_PATH) -> N
                     try:
                         inf_params = r_params_panel["read"]()
                         j_cfg = r_judge_ctrl["get_config"]()
+                        cfgs = _build_target_configs(
+                            selected_presets_list,
+                            r_custom_targets.value or "",
+                            custom_base_url=r_baseurl.value,
+                            inference_params=inf_params,
+                        )
                     except Exception as exc:
                         ui.notify(f"パラメータ設定エラー: {exc}", type="negative")
                         return
 
                     r_status.text = (
                         f"モデルAPI呼び出し・評価を実行中... "
-                        f"（対象: {len(specs)}モデル / 推論設定: {_format_inference_params_summary(inf_params)}）"
+                        f"（対象: {len(cfgs)}モデル / 推論設定: {_format_inference_params_summary(inf_params)}）"
                     )
                     try:
-                        cfgs = [
-                            ModelEndpointConfig.from_target_spec(
-                                sp,
-                                base_url=(r_baseurl.value or "").strip() or None,
-                                temperature=inf_params["temperature"],
-                                top_p=inf_params["top_p"],
-                                top_k=inf_params["top_k"],
-                                max_tokens=inf_params["max_tokens"],
-                                reasoning_effort=inf_params["reasoning_effort"],
-                                seed=inf_params["seed"],
-                                frequency_penalty=inf_params["frequency_penalty"],
-                                presence_penalty=inf_params["presence_penalty"],
-                                extra_params=inf_params["extra_params"],
-                                system_prompt=inf_params["system_prompt"],
-                                timeout_seconds=inf_params["timeout_seconds"],
-                            )
-                            for sp in specs
-                        ]
                         if r_dataset.value == "custom_prompt":
                             if not r_custom_prompt.value.strip():
                                 ui.notify("カスタムプロンプトを入力してください", type="warning")

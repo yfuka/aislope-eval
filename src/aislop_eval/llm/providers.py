@@ -2,28 +2,53 @@
 
 from __future__ import annotations
 
+import io
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
-from dotenv import load_dotenv
+from dotenv import dotenv_values
 
-ProviderName = Literal["gemini", "openai", "anthropic", "ollama"]
-AutoOrProvider = Literal["auto", "gemini", "openai", "anthropic", "ollama"]
-CloudProviderName = Literal["gemini", "openai", "anthropic"]
+ProviderName = Literal["gemini", "openai", "anthropic", "openrouter", "ollama"]
+AutoOrProvider = Literal["auto", "gemini", "openai", "anthropic", "openrouter", "ollama"]
+CloudProviderName = Literal["gemini", "openai", "anthropic", "openrouter"]
 
-CLOUD_PROVIDERS: tuple[CloudProviderName, ...] = ("gemini", "openai", "anthropic")
+ALL_PROVIDERS: tuple[ProviderName, ...] = (
+    "gemini",
+    "openai",
+    "anthropic",
+    "openrouter",
+    "ollama",
+)
+CLOUD_PROVIDERS: tuple[CloudProviderName, ...] = (
+    "gemini",
+    "openai",
+    "anthropic",
+    "openrouter",
+)
 
 PROVIDER_LABELS: dict[ProviderName, str] = {
     "gemini": "Google (Gemini)",
     "openai": "OpenAI",
     "anthropic": "Anthropic (Claude)",
+    "openrouter": "OpenRouter",
     "ollama": "Ollama (ローカル)",
 }
+
+DEFAULT_BASE_URLS: dict[ProviderName, str] = {
+    "gemini": "https://generativelanguage.googleapis.com/v1beta",
+    "openai": "https://api.openai.com/v1",
+    "anthropic": "https://api.anthropic.com/v1",
+    "openrouter": "https://openrouter.ai/api/v1",
+    "ollama": "http://localhost:11434",
+}
+OPENROUTER_DEFAULT_BASE_URL = DEFAULT_BASE_URLS["openrouter"]
 
 ANTHROPIC_REQUIRED_DEFAULT_MAX_TOKENS = 8192
 
@@ -36,6 +61,34 @@ REASONING_EFFORT_CHOICES: tuple[str, ...] = (
     "xhigh",
     "max",
 )
+
+_TRACKED_ENV_KEYS: tuple[str, ...] = (
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "OPENAI_API_KEY",
+    "OPENAI_BASE_URL",
+    "ANTHROPIC_API_KEY",
+    "OPENROUTER_API_KEY",
+    "OPENROUTER_BASE_URL",
+    "OLLAMA_BASE_URL",
+    "OLLAMA_HOST",
+)
+_SECRET_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "OPENROUTER_API_KEY",
+    }
+)
+
+_OPENROUTER_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._:-]*$")
+
+# Track variables loaded from `.env` so edits/deletions in `.env` can be synced live
+# without clobbering externally exported shell variables (unless explicitly forced).
+_DOTENV_MANAGED_KEYS: dict[str, str] = {}
+_DOTENV_LAST_STATE: tuple[Path, bytes, frozenset[str]] | None = None
 
 
 @dataclass(frozen=True)
@@ -165,6 +218,43 @@ MODEL_CATALOG: dict[ProviderName, tuple[ModelPreset, ...]] = {
             reasoning_efforts=("low", "medium", "high"),
         ),
     ),
+    "openrouter": (
+        ModelPreset(
+            provider="openrouter",
+            model_id="openai/gpt-6.2-sol",
+            display_name="GPT-6.2 Sol",
+            description="OpenRouter経由・バランス主力（既定）",
+            reasoning_efforts=("low", "medium", "high", "xhigh"),
+        ),
+        ModelPreset(
+            provider="openrouter",
+            model_id="openai/gpt-6.1-terra",
+            display_name="GPT-6.1 Terra",
+            description="OpenRouter経由・高速＆自然な文章生成",
+            reasoning_efforts=("low", "medium", "high"),
+        ),
+        ModelPreset(
+            provider="openrouter",
+            model_id="anthropic/claude-sonnet-5-5",
+            display_name="Claude Sonnet 5.5",
+            description="OpenRouter経由・Anthropic主力",
+            reasoning_efforts=("low", "medium", "high", "max"),
+        ),
+        ModelPreset(
+            provider="openrouter",
+            model_id="google/gemini-4-neon",
+            display_name="Gemini 4 Neon",
+            description="OpenRouter経由・Googleフロンティア",
+            reasoning_efforts=("minimal", "low", "medium", "high", "xhigh"),
+        ),
+        ModelPreset(
+            provider="openrouter",
+            model_id="google/gemini-3.8-flash",
+            display_name="Gemini 3.8 Flash",
+            description="OpenRouter経由・高速バランス型",
+            reasoning_efforts=("low", "medium", "high"),
+        ),
+    ),
     "ollama": (
         ModelPreset(
             provider="ollama",
@@ -185,8 +275,25 @@ DEFAULT_MODELS: dict[ProviderName, str] = {
     "gemini": "gemini-3.8-flash",
     "openai": "gpt-6.2-sol",
     "anthropic": "claude-sonnet-5-5",
+    "openrouter": "openai/gpt-6.2-sol",
     "ollama": "qwen2.5:7b",
 }
+
+
+@dataclass(frozen=True)
+class ProviderStatus:
+    """Human-readable runtime status for one LLM provider."""
+
+    provider: ProviderName
+    label: str
+    configured: bool
+    effective_base_url: str
+    endpoint_host: str
+    is_custom_base_url: bool
+    key_source: str | None
+    base_url_source: str | None
+    via_openrouter_fallback: bool = False
+    warnings: tuple[str, ...] = ()
 
 
 def list_model_presets(provider: ProviderName | None = None) -> list[ModelPreset]:
@@ -194,7 +301,7 @@ def list_model_presets(provider: ProviderName | None = None) -> list[ModelPreset
     if provider is not None:
         return list(MODEL_CATALOG.get(provider, ()))
     presets: list[ModelPreset] = []
-    for prov in ("gemini", "openai", "anthropic", "ollama"):
+    for prov in ALL_PROVIDERS:
         presets.extend(MODEL_CATALOG[prov])
     return presets
 
@@ -207,14 +314,167 @@ def get_provider_model_options(provider: ProviderName) -> dict[str, str]:
     }
 
 
-def ensure_dotenv_loaded(dotenv_path: str | Path | None = None) -> None:
-    """Load variables from `.env` in CWD (without overriding already-exported shell env vars)."""
+def _is_openrouter_url(url: str | None) -> bool:
+    if not url:
+        return False
+    host = (urlsplit(url.strip()).hostname or "").lower()
+    return host == "openrouter.ai" or host.endswith(".openrouter.ai")
+
+
+def _extract_host(url: str) -> str:
+    parsed = urlsplit(url.strip())
+    return parsed.netloc or url.strip()
+
+
+def _sanitize_url_for_display(url: str) -> str:
+    """Remove query string (e.g., Gemini `?key=...`) before showing URLs in error messages."""
+    parsed = urlsplit(url.strip())
+    if not parsed.scheme:
+        return url.strip()
+    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
+
+
+def _mask_env_preview(key: str, val: str) -> str:
+    cleaned = val.strip()
+    if not cleaned:
+        return "(空)"
+    if key in _SECRET_ENV_KEYS:
+        if len(cleaned) <= 8:
+            return "*" * len(cleaned)
+        return f"{cleaned[:5]}...{cleaned[-4:]}"
+    return cleaned
+
+
+def _parse_dotenv_bytes(raw_bytes: bytes) -> dict[str, str]:
+    text = raw_bytes.decode("utf-8-sig", errors="replace")
+    parsed = dotenv_values(stream=io.StringIO(text))
+    return {k: v for k, v in parsed.items() if k and v is not None}
+
+
+def _resolve_dotenv_path(dotenv_path: str | Path | None = None) -> Path:
     if dotenv_path is not None:
-        load_dotenv(dotenv_path=Path(dotenv_path), override=False)
-    else:
-        cwd_env = Path.cwd() / ".env"
-        if cwd_env.exists():
-            load_dotenv(dotenv_path=cwd_env, override=False)
+        return Path(dotenv_path)
+    return Path.cwd() / ".env"
+
+
+def _sync_dotenv(
+    dotenv_path: str | Path | None = None,
+    *,
+    override_shell: bool = False,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Synchronize `.env` into `os.environ` while preserving shell env precedence by default.
+
+    Variables that were loaded from `.env` are tracked so edits and removals in `.env`
+    take effect live without restarting a long-running Web server. Externally exported
+    shell variables are never overwritten unless ``override_shell=True``.
+    """
+    global _DOTENV_LAST_STATE
+
+    target = _resolve_dotenv_path(dotenv_path)
+    resolved = target.resolve()
+
+    if not target.exists():
+        removed: list[str] = []
+        for k, prev_val in list(_DOTENV_MANAGED_KEYS.items()):
+            if os.environ.get(k) == prev_val:
+                os.environ.pop(k, None)
+                removed.append(k)
+            _DOTENV_MANAGED_KEYS.pop(k, None)
+        _DOTENV_LAST_STATE = None
+        return {
+            "path": str(target),
+            "exists": False,
+            "updated": [],
+            "removed": removed,
+            "shadowed": [],
+        }
+
+    raw_bytes = target.read_bytes()
+    if (
+        not force
+        and not override_shell
+        and _DOTENV_LAST_STATE is not None
+        and _DOTENV_LAST_STATE[0] == resolved
+        and _DOTENV_LAST_STATE[1] == raw_bytes
+        and all(os.environ.get(k) is not None for k in _DOTENV_LAST_STATE[2])
+    ):
+        return {
+            "path": str(target),
+            "exists": True,
+            "updated": [],
+            "removed": [],
+            "shadowed": [],
+        }
+
+    parsed = _parse_dotenv_bytes(raw_bytes)
+    updated: list[str] = []
+    removed: list[str] = []
+    shadowed: list[str] = []
+
+    # Remove keys that were previously loaded from `.env` but deleted/commented out now.
+    for k, prev_val in list(_DOTENV_MANAGED_KEYS.items()):
+        if k not in parsed:
+            if os.environ.get(k) == prev_val:
+                os.environ.pop(k, None)
+                removed.append(k)
+            _DOTENV_MANAGED_KEYS.pop(k, None)
+
+    for k, new_val in parsed.items():
+        current = os.environ.get(k)
+        was_managed = k in _DOTENV_MANAGED_KEYS and current == _DOTENV_MANAGED_KEYS[k]
+
+        if current is None or was_managed or override_shell:
+            if current != new_val:
+                os.environ[k] = new_val
+                updated.append(k)
+            _DOTENV_MANAGED_KEYS[k] = new_val
+        else:
+            # Externally set shell/process variable takes precedence.
+            _DOTENV_MANAGED_KEYS.pop(k, None)
+            if current != new_val:
+                shadowed.append(k)
+
+    _DOTENV_LAST_STATE = (resolved, raw_bytes, frozenset(parsed.keys()))
+    return {
+        "path": str(target),
+        "exists": True,
+        "updated": updated,
+        "removed": removed,
+        "shadowed": shadowed,
+    }
+
+
+def ensure_dotenv_loaded(dotenv_path: str | Path | None = None) -> None:
+    """Load and live-sync variables from `.env` without overriding external shell env vars."""
+    _sync_dotenv(dotenv_path=dotenv_path, override_shell=False, force=False)
+
+
+def reload_dotenv(
+    dotenv_path: str | Path | None = None,
+    *,
+    override_shell: bool = False,
+) -> dict[str, Any]:
+    """Force a reload of `.env`, optionally overriding existing shell environment variables."""
+    return _sync_dotenv(dotenv_path=dotenv_path, override_shell=override_shell, force=True)
+
+
+def _describe_env_origin(var_name: str) -> str:
+    current = os.environ.get(var_name)
+    if current is None:
+        return "未設定"
+    if var_name in _DOTENV_MANAGED_KEYS and _DOTENV_MANAGED_KEYS[var_name] == current:
+        return ".env"
+    return "シェル環境変数"
+
+
+def _resolve_openrouter_fallback_key() -> str | None:
+    """Reuse `OPENAI_API_KEY` for OpenRouter when `OPENAI_BASE_URL` explicitly targets openrouter.ai."""
+    oai_url = os.environ.get("OPENAI_BASE_URL") or ""
+    oai_key = os.environ.get("OPENAI_API_KEY") or ""
+    if _is_openrouter_url(oai_url) and oai_key:
+        return oai_key
+    return None
 
 
 def resolve_api_key(
@@ -226,14 +486,58 @@ def resolve_api_key(
     if explicit_key:
         return explicit_key
     if api_key_env:
-        return os.environ.get(api_key_env)
+        return os.environ.get(api_key_env) or None
     if provider == "gemini":
-        return os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+        return os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or None
     if provider == "openai":
-        return os.environ.get("OPENAI_API_KEY")
+        return os.environ.get("OPENAI_API_KEY") or None
     if provider == "anthropic":
-        return os.environ.get("ANTHROPIC_API_KEY")
+        return os.environ.get("ANTHROPIC_API_KEY") or None
+    if provider == "openrouter":
+        return os.environ.get("OPENROUTER_API_KEY") or _resolve_openrouter_fallback_key()
     return None
+
+
+def _is_keyless_custom_endpoint(provider: ProviderName, base_url: str | None) -> bool:
+    """Return True when ``base_url`` targets a non-default third-party/local proxy (e.g. vLLM)."""
+    if not base_url:
+        return False
+    cleaned = base_url.strip().rstrip("/")
+    if not cleaned:
+        return False
+    if cleaned == DEFAULT_BASE_URLS[provider].rstrip("/"):
+        return False
+    if _is_openrouter_url(cleaned):
+        return False
+    return True
+
+
+def resolve_base_url(provider: ProviderName, explicit_base_url: str | None = None) -> str | None:
+    """Return explicitly customized base URL for a provider, or `None` when using the default."""
+    ensure_dotenv_loaded()
+    if explicit_base_url:
+        return explicit_base_url
+    if provider == "openai":
+        return os.environ.get("OPENAI_BASE_URL") or None
+    if provider == "openrouter":
+        direct = os.environ.get("OPENROUTER_BASE_URL") or None
+        if direct:
+            return direct
+        if not os.environ.get("OPENROUTER_API_KEY") and _resolve_openrouter_fallback_key():
+            return os.environ.get("OPENAI_BASE_URL") or None
+        return None
+    if provider == "ollama":
+        return os.environ.get("OLLAMA_BASE_URL") or os.environ.get("OLLAMA_HOST") or None
+    return None
+
+
+def get_effective_base_url(
+    provider: ProviderName,
+    explicit_base_url: str | None = None,
+) -> str:
+    """Return the actual endpoint root URL (custom override or provider default)."""
+    custom = resolve_base_url(provider, explicit_base_url)
+    return (custom or DEFAULT_BASE_URLS[provider]).rstrip("/")
 
 
 def is_provider_configured(provider: ProviderName) -> bool:
@@ -242,18 +546,120 @@ def is_provider_configured(provider: ProviderName) -> bool:
         return True
     if resolve_api_key(provider):
         return True
-    return bool(resolve_base_url(provider))
+    return _is_keyless_custom_endpoint(provider, resolve_base_url(provider))
 
 
-def resolve_base_url(provider: ProviderName, explicit_base_url: str | None = None) -> str | None:
+def get_provider_status(provider: ProviderName) -> ProviderStatus:
+    """Inspect active credentials, endpoint host, and configuration warnings for a provider."""
     ensure_dotenv_loaded()
-    if explicit_base_url:
-        return explicit_base_url
-    if provider == "openai":
-        return os.environ.get("OPENAI_BASE_URL") or None
-    if provider == "ollama":
-        return os.environ.get("OLLAMA_BASE_URL") or os.environ.get("OLLAMA_HOST") or None
-    return None
+    effective_url = get_effective_base_url(provider)
+    default_url = DEFAULT_BASE_URLS[provider]
+    custom_url = resolve_base_url(provider)
+    is_custom = bool(custom_url and custom_url.rstrip("/") != default_url.rstrip("/"))
+    host = _extract_host(effective_url)
+    warnings: list[str] = []
+    key_source: str | None = None
+    base_url_source: str | None = None
+    via_fallback = False
+
+    if provider == "gemini":
+        if os.environ.get("GEMINI_API_KEY"):
+            key_source = f"GEMINI_API_KEY ({_describe_env_origin('GEMINI_API_KEY')})"
+        elif os.environ.get("GOOGLE_API_KEY"):
+            key_source = f"GOOGLE_API_KEY ({_describe_env_origin('GOOGLE_API_KEY')})"
+        base_url_source = "既定値"
+    elif provider == "openai":
+        oai_key = os.environ.get("OPENAI_API_KEY") or ""
+        oai_url = os.environ.get("OPENAI_BASE_URL") or ""
+        if oai_key:
+            key_source = f"OPENAI_API_KEY ({_describe_env_origin('OPENAI_API_KEY')})"
+        if oai_url:
+            base_url_source = f"OPENAI_BASE_URL ({_describe_env_origin('OPENAI_BASE_URL')})"
+            if _is_openrouter_url(oai_url):
+                warnings.append(
+                    "OPENAI_BASE_URL が OpenRouter に向いています。OpenAI本家と併用したい場合は OPENROUTER_API_KEY へ移行してください。"
+                )
+        else:
+            base_url_source = "既定値"
+            if oai_key.startswith("sk-or-"):
+                warnings.append(
+                    "OPENAI_API_KEY に OpenRouter のキー (sk-or-...) が設定されていますが OPENAI_BASE_URL が未設定のため api.openai.com に送信されます。OPENROUTER_API_KEY に設定し直してください。"
+                )
+    elif provider == "anthropic":
+        if os.environ.get("ANTHROPIC_API_KEY"):
+            key_source = f"ANTHROPIC_API_KEY ({_describe_env_origin('ANTHROPIC_API_KEY')})"
+        base_url_source = "既定値"
+    elif provider == "openrouter":
+        if os.environ.get("OPENROUTER_API_KEY"):
+            key_source = f"OPENROUTER_API_KEY ({_describe_env_origin('OPENROUTER_API_KEY')})"
+        elif _resolve_openrouter_fallback_key():
+            key_source = (
+                f"OPENAI_API_KEY ({_describe_env_origin('OPENAI_API_KEY')} / OPENAI_BASE_URL互換)"
+            )
+            via_fallback = True
+        if os.environ.get("OPENROUTER_BASE_URL"):
+            base_url_source = (
+                f"OPENROUTER_BASE_URL ({_describe_env_origin('OPENROUTER_BASE_URL')})"
+            )
+        elif via_fallback and os.environ.get("OPENAI_BASE_URL"):
+            base_url_source = f"OPENAI_BASE_URL ({_describe_env_origin('OPENAI_BASE_URL')})"
+        else:
+            base_url_source = "既定値"
+    elif provider == "ollama":
+        key_source = "不要 (ローカル)"
+        if os.environ.get("OLLAMA_BASE_URL"):
+            base_url_source = f"OLLAMA_BASE_URL ({_describe_env_origin('OLLAMA_BASE_URL')})"
+        elif os.environ.get("OLLAMA_HOST"):
+            base_url_source = f"OLLAMA_HOST ({_describe_env_origin('OLLAMA_HOST')})"
+        else:
+            base_url_source = "既定値"
+
+    return ProviderStatus(
+        provider=provider,
+        label=PROVIDER_LABELS[provider],
+        configured=is_provider_configured(provider),
+        effective_base_url=effective_url,
+        endpoint_host=host,
+        is_custom_base_url=is_custom,
+        key_source=key_source,
+        base_url_source=base_url_source,
+        via_openrouter_fallback=via_fallback,
+        warnings=tuple(warnings),
+    )
+
+
+def get_env_diagnostics(dotenv_path: str | Path | None = None) -> dict[str, Any]:
+    """Return `.env` load status, shell-shadowed variables, and per-provider connection status."""
+    ensure_dotenv_loaded(dotenv_path=dotenv_path)
+    target = _resolve_dotenv_path(dotenv_path)
+    exists = target.exists()
+
+    shadowed_vars: list[dict[str, str]] = []
+    if exists:
+        parsed = _parse_dotenv_bytes(target.read_bytes())
+        for key, dotenv_val in parsed.items():
+            if not dotenv_val:
+                continue
+            current = os.environ.get(key)
+            if current is None or current == dotenv_val:
+                continue
+            is_tracked = key in _TRACKED_ENV_KEYS
+            if is_tracked:
+                shadowed_vars.append(
+                    {
+                        "key": key,
+                        "shell_preview": _mask_env_preview(key, current),
+                        "dotenv_preview": _mask_env_preview(key, dotenv_val),
+                    }
+                )
+
+    providers = {prov: get_provider_status(prov) for prov in ALL_PROVIDERS}
+    return {
+        "dotenv_path": str(target),
+        "dotenv_exists": exists,
+        "shadowed_vars": shadowed_vars,
+        "providers": providers,
+    }
 
 
 def detect_available_provider() -> ProviderName:
@@ -264,9 +670,11 @@ def detect_available_provider() -> ProviderName:
         return "openai"
     if os.environ.get("ANTHROPIC_API_KEY"):
         return "anthropic"
+    if os.environ.get("OPENROUTER_API_KEY"):
+        return "openrouter"
     raise ValueError(
         "利用可能なAPIキー環境変数が見つかりません。"
-        "GEMINI_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY のいずれかを設定するか、"
+        "GEMINI_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY / OPENROUTER_API_KEY のいずれかを設定するか、"
         "ollama:... を指定してください。"
     )
 
@@ -275,7 +683,17 @@ def _normalize_provider_alias(raw: str) -> str:
     lowered = raw.strip().lower()
     if lowered == "google":
         return "gemini"
+    if lowered in ("or", "open-router"):
+        return "openrouter"
     return lowered
+
+
+def _looks_like_openrouter_slug(raw: str) -> bool:
+    """Return True when ``raw`` matches OpenRouter's ``vendor/model`` (optional ``:variant``) slug."""
+    cleaned = raw.strip()
+    if not cleaned or "://" in cleaned or cleaned.count("/") != 1:
+        return False
+    return bool(_OPENROUTER_SLUG_RE.match(cleaned))
 
 
 def _normalize_effort_value(raw: str | None) -> str | None:
@@ -387,21 +805,26 @@ class ModelEndpointConfig:
         if "=" in spec:
             spec, custom_label = spec.split("=", 1)
 
+        spec = spec.strip()
         parts = spec.split(":", 1)
         head_norm = _normalize_provider_alias(parts[0])
         spec_norm = _normalize_provider_alias(spec)
 
-        if len(parts) == 2 and head_norm in ("gemini", "openai", "anthropic", "ollama"):
+        if len(parts) == 2 and head_norm in ALL_PROVIDERS:
             prov: AutoOrProvider = head_norm  # type: ignore[assignment]
-            model_name = parts[1].strip() or None
-        elif spec_norm in ("auto", "gemini", "openai", "anthropic", "ollama"):
+            model_name: str | None = parts[1].strip() or None
+        elif spec_norm in ("auto", *ALL_PROVIDERS):
             prov = spec_norm  # type: ignore[assignment]
             model_name = None
+        elif _looks_like_openrouter_slug(spec):
+            prov = "openrouter"
+            model_name = spec
         else:
             raise ValueError(
                 f"モデルの指定形式が不正です: '{spec}'。"
                 "'gemini:gemini-3.8-flash'、'openai:gpt-6.2-sol'、'anthropic:claude-sonnet-5-5'、"
-                "'ollama:qwen2.5:7b' のように 'プロバイダ:モデル名' で指定してください。"
+                "'openrouter:openai/gpt-6.1-terra'（または OpenRouter スラッグ 'openai/gpt-6.1-terra'）、"
+                "'ollama:qwen2.5:7b' のように指定してください。"
             )
 
         return cls(
@@ -431,13 +854,21 @@ class ModelEndpointConfig:
         model = self.model or DEFAULT_MODELS[prov]
         key = resolve_api_key(prov, self.api_key, self.api_key_env)
         effective_base_url = resolve_base_url(prov, self.base_url)
-        if prov in ("gemini", "openai", "anthropic") and not key and not effective_base_url:
+        if prov in CLOUD_PROVIDERS and not key and not _is_keyless_custom_endpoint(prov, effective_base_url):
             env_hint = {
                 "gemini": "GEMINI_API_KEY または GOOGLE_API_KEY",
                 "openai": "OPENAI_API_KEY",
                 "anthropic": "ANTHROPIC_API_KEY",
+                "openrouter": "OPENROUTER_API_KEY（または OPENAI_BASE_URL=https://openrouter.ai/api/v1 と OPENAI_API_KEY）",
             }[prov]
-            raise ValueError(f"{prov} の呼び出しには環境変数（または .env ファイルの） {env_hint} の設定が必要です。")
+            extra = (
+                f"（OpenRouter以外のOpenAI互換APIで使う場合は 'openai:{model}' のように指定してください）"
+                if prov == "openrouter"
+                else ""
+            )
+            raise ValueError(
+                f"{prov} の呼び出しには環境変数（または .env ファイルの） {env_hint} の設定が必要です。{extra}"
+            )
         label = self.label or f"{prov}:{model}"
         return prov, model, key, effective_base_url, label
 
@@ -488,7 +919,7 @@ def build_api_request(
     params: dict[str, Any] = {}
 
     if prov == "gemini":
-        root = (base_url or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
+        root = (base_url or DEFAULT_BASE_URLS["gemini"]).rstrip("/")
         url = f"{root}/models/{model}:generateContent"
         if key:
             params["key"] = key
@@ -522,11 +953,13 @@ def build_api_request(
         if config.extra_params:
             _deep_merge(payload, config.extra_params)
 
-    elif prov == "openai":
-        root = (base_url or "https://api.openai.com/v1").rstrip("/")
+    elif prov in ("openai", "openrouter"):
+        root = (base_url or DEFAULT_BASE_URLS[prov]).rstrip("/")
         url = f"{root}/chat/completions"
         if key:
             headers["Authorization"] = f"Bearer {key}"
+        if prov == "openrouter":
+            headers["X-Title"] = "aislop-eval"
         messages: list[dict[str, str]] = []
         if sys_prompt:
             messages.append({"role": "system", "content": sys_prompt})
@@ -555,7 +988,7 @@ def build_api_request(
             _deep_merge(payload, config.extra_params)
 
     elif prov == "anthropic":
-        root = (base_url or "https://api.anthropic.com/v1").rstrip("/")
+        root = (base_url or DEFAULT_BASE_URLS["anthropic"]).rstrip("/")
         url = f"{root}/messages"
         headers = {
             "x-api-key": key or "",
@@ -586,7 +1019,7 @@ def build_api_request(
             _deep_merge(payload, config.extra_params)
 
     elif prov == "ollama":
-        root = (base_url or "http://localhost:11434").rstrip("/")
+        root = (base_url or DEFAULT_BASE_URLS["ollama"]).rstrip("/")
         url = f"{root}/api/chat"
         messages = []
         if sys_prompt:
@@ -633,7 +1066,12 @@ def build_api_request(
     )
 
 
-def _raise_for_status_with_detail(resp: httpx.Response, provider: str, model: str) -> None:
+def _raise_for_status_with_detail(
+    resp: httpx.Response,
+    provider: str,
+    model: str,
+    url: str = "",
+) -> None:
     if not resp.is_error:
         return
     detail = ""
@@ -651,9 +1089,24 @@ def _raise_for_status_with_detail(resp: httpx.Response, provider: str, model: st
         detail = resp.text[:300].strip()
     if not detail:
         detail = resp.text[:300].strip()
-    msg = f"{provider}:{model} API エラー (HTTP {resp.status_code})"
+
+    raw_url = url or (str(resp.request.url) if getattr(resp, "request", None) is not None else "")
+    safe_url = _sanitize_url_for_display(raw_url)
+    loc = f" @ {safe_url}" if safe_url else ""
+    msg = f"{provider}:{model} API エラー (HTTP {resp.status_code}{loc})"
     if detail:
         msg = f"{msg}: {detail}"
+    if (
+        provider == "openai"
+        and resp.status_code == 401
+        and "api.openai.com" in safe_url
+        and (os.environ.get("OPENAI_API_KEY") or "").startswith("sk-or-")
+    ):
+        msg = (
+            f"{msg} "
+            "[ヒント: OpenRouter のキーが api.openai.com に送信されています。"
+            "OPENROUTER_API_KEY を設定して openrouter:... または vendor/model 形式で指定してください]"
+        )
     raise httpx.HTTPStatusError(msg, request=resp.request, response=resp)
 
 
@@ -673,7 +1126,7 @@ def generate_text_from_api(
             params=req.params or None,
             json=req.payload,
         )
-        _raise_for_status_with_detail(resp, req.provider, req.model)
+        _raise_for_status_with_detail(resp, req.provider, req.model, url=req.url)
         body = resp.json()
 
     if req.provider == "gemini":
@@ -681,7 +1134,7 @@ def generate_text_from_api(
         parts = candidates[0].get("content", {}).get("parts", []) if candidates else []
         text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
         usage = body.get("usageMetadata", {})
-    elif req.provider == "openai":
+    elif req.provider in ("openai", "openrouter"):
         choices = body.get("choices") or []
         msg_content = choices[0].get("message", {}).get("content") if choices else ""
         if isinstance(msg_content, list):
