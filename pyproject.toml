@@ -1,13 +1,18 @@
 [project]
 name = "aislop"
 version = "0.1.0"
-description = "Add your description here"
+description = "All-in-one AI-likeness (AI Slop) evaluation toolkit for Japanese and English text"
 readme = "README.md"
 authors = [
     { name = "yfuka", email = "59156836+yfuka@users.noreply.github.com" }
 ]
 requires-python = ">=3.13"
-dependencies = []
+dependencies = [
+    "httpx>=0.29.0",
+    "rich>=15.0.0",
+    "sudachidict-core>=20261015",
+    "sudachipy>=0.7.0",
+]
 
 [project.scripts]
 aislop = "aislop:main"
@@ -15,3 +20,8 @@ aislop = "aislop:main"
 [build-system]
 requires = ["uv_build>=0.13.5,<0.14.0"]
 build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
