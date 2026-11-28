@@ -1,11 +1,4 @@
-"""Multi-output homogenization & 3-layer diversity analyzer (Criterion U4).
-
-Grounded in:
-- Guo, Shang, & Clavel (TACL 2025): Lexical, Syntactic, and Semantic diversity
-- Shaib et al. (EMNLP 2024): POS syntactic template repetition & compression ratio
-- Kirk et al. (ICLR 2024) & SlopBench (2026): Mode collapse and repeated openers
-- Reinhart et al. (PNAS 2025): Genre/register flattening across tasks
-"""
+"""Multi-output homogenization & 3-layer diversity analyzer (Criterion U4)."""
 
 from __future__ import annotations
 
@@ -17,9 +10,10 @@ from collections import Counter
 from itertools import combinations
 from typing import Any
 
-from aislop.ja_nlp import get_tokenizer
-from aislop.models import CriterionScore, DocumentReport, score_to_grade
 from sudachipy import SplitMode
+
+from aislop_eval.core.ja_nlp import get_tokenizer
+from aislop_eval.core.models import CriterionScore, DocumentReport, score_to_grade
 
 _EN_WORD_RE = re.compile(r"[A-Za-z]+(?:'[A-Za-z]+)?")
 _EN_STOPWORDS = frozenset(
@@ -79,7 +73,6 @@ def _pairwise_tfidf_cosine(token_lists: list[list[str]]) -> float:
         for t in set(toks):
             df[t] += 1
 
-    # Smoothed IDF (+1.0 constant so terms shared across all outputs still contribute!)
     idf = {t: math.log((n_docs + 1.0) / (c + 1.0)) + 1.0 for t, c in df.items()}
 
     vectors: list[dict[str, float]] = []
@@ -119,7 +112,6 @@ def _pos_template_overlap_and_compression(docs: list[DocumentReport]) -> tuple[f
     all_templates: list[str] = []
     for d in docs:
         tpls = d.raw_metrics.get("pos_templates", [])
-        # Use 5-token prefix of each sentence POS sequence as structural template
         prefixes = ["-".join(t.split("-")[:6]) for t in tpls if t]
         template_sets.append(Counter(prefixes))
         all_templates.extend(prefixes)
@@ -146,7 +138,6 @@ def evaluate_homogenization(
     docs: list[DocumentReport],
     raw_texts: list[str],
 ) -> tuple[CriterionScore, dict[str, Any]]:
-    """Evaluate Criterion U4 (collective homogenization / 金太郎飴感) across >= 2 outputs."""
     if len(docs) < 2:
         score = CriterionScore(
             criterion_id="U4",
@@ -161,7 +152,6 @@ def evaluate_homogenization(
         )
         return score, {}
 
-    # 1. Opener & Closer similarity (SlopBench 2026)
     openers = [str(d.raw_metrics.get("first_sentence", "")) for d in docs]
     closers = [str(d.raw_metrics.get("last_sentence", "")) for d in docs]
     opener_sims = [_dice_similarity(a, b, 3) for a, b in combinations(openers, 2)]
@@ -169,17 +159,14 @@ def evaluate_homogenization(
     opener_sim_mean = round(statistics.mean(opener_sims), 3) if opener_sims else 0.0
     closer_sim_mean = round(statistics.mean(closer_sims), 3) if closer_sims else 0.0
 
-    # 2. Lexical & Content overlap (Guo et al., TACL 2025)
     token_lists = [
         _extract_content_tokens(txt, doc.language) for txt, doc in zip(raw_texts, docs)
     ]
     content_cosine = _pairwise_tfidf_cosine(token_lists)
     distinct_2 = _distinct_ngram_ratio(token_lists, n=2)
 
-    # 3. Syntactic template repetition (Shaib et al., EMNLP 2024)
     pos_overlap, pos_compression = _pos_template_overlap_and_compression(docs)
 
-    # 4. Cross-genre register flattening check (Reinhart et al., PNAS 2025)
     unique_genres = {d.genre for d in docs}
     genre_flattening = False
     if len(unique_genres) >= 2:
@@ -198,7 +185,6 @@ def evaluate_homogenization(
         elif len(u2_cvs) >= 2 and max(u2_cvs) - min(u2_cvs) < 0.06:
             genre_flattening = True
 
-    # Combine into U4 slop intensity (0 - 100)
     intensity = 0.0
     if opener_sim_mean > 0.30:
         intensity += min(35.0, (opener_sim_mean - 0.30) * 70.0)
@@ -248,7 +234,7 @@ def evaluate_homogenization(
     )
 
     corpus_summary = {
-        "criterion_means": _compute_corpus_criterion_means(docs),
+        "criterion_means": compute_corpus_criterion_means(docs),
         "quality_gate_pass_rate": round(
             sum(1 for d in docs if d.quality_gate.passed) / len(docs), 3
         ),
@@ -257,7 +243,7 @@ def evaluate_homogenization(
     return criterion, corpus_summary
 
 
-def _compute_corpus_criterion_means(docs: list[DocumentReport]) -> dict[str, float]:
+def compute_corpus_criterion_means(docs: list[DocumentReport]) -> dict[str, float]:
     keys: list[str] = []
     for d in docs:
         for k in d.criteria:

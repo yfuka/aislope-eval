@@ -1,4 +1,4 @@
-"""Single-document local AI-likeness evaluator covering U1-U3 and J1-J3."""
+"""Single-document local AI-likeness evaluator covering Gate, U1-U3, and J1-J3."""
 
 from __future__ import annotations
 
@@ -6,8 +6,8 @@ import re
 import statistics
 from typing import Any
 
-from aislop.ja_nlp import JapaneseAnalysisResult, analyze_japanese_prose
-from aislop.lexicon import (
+from aislop_eval.core.ja_nlp import JapaneseAnalysisResult, analyze_japanese_prose
+from aislop_eval.core.lexicon import (
     EN_U1_RULES,
     EN_U3_RULES,
     JA_J1_RULES,
@@ -21,7 +21,7 @@ from aislop.lexicon import (
     JA_U3_RULES,
     PatternRule,
 )
-from aislop.models import (
+from aislop_eval.core.models import (
     CriterionScore,
     DocumentReport,
     Genre,
@@ -30,7 +30,7 @@ from aislop.models import (
     SpanFinding,
     score_to_grade,
 )
-from aislop.preprocess import ParsedDocument, parse_document
+from aislop_eval.core.preprocess import ParsedDocument, parse_document
 
 _EN_STOPWORDS = frozenset(
     {
@@ -50,7 +50,6 @@ _EN_INIT_CONN_RE = re.compile(
 
 
 def compute_mattr(tokens: list[str], window: int = 50) -> float:
-    """Compute Moving-Average Type-Token Ratio (length-invariant lexical diversity)."""
     if not tokens:
         return 0.0
     if len(tokens) <= window:
@@ -63,7 +62,6 @@ def compute_mattr(tokens: list[str], window: int = 50) -> float:
 
 
 def _clamp_score(intensity: float) -> tuple[float, float]:
-    """Convert 0-100 slop intensity into (0.0-2.0 rubric score, clamped 0-100 intensity)."""
     clamped = round(min(100.0, max(0.0, intensity)), 1)
     rubric = round(max(0.0, 2.0 * (1.0 - clamped / 100.0)), 2)
     return rubric, clamped
@@ -117,15 +115,14 @@ def evaluate_document(
     language: Language | None = None,
     genre: Genre = "general",
     audience: str = "",
+    must_include: list[str] | None = None,
     min_chars: int | None = None,
     max_chars: int | None = None,
 ) -> DocumentReport:
-    """Evaluate a single text locally across Universal 1-3 (and Japanese 1-3 when Japanese)."""
     effective_genre = _infer_effective_genre(genre, audience)
     doc = parse_document(text, language)
     lang = doc.language
 
-    # Prerequisite Quality Gate (local checks)
     gate_issues: list[str] = []
     if doc.char_count == 0:
         gate_issues.append("テキストが空です。")
@@ -133,13 +130,19 @@ def evaluate_document(
         gate_issues.append(f"文字数（{doc.char_count}字）が下限（{min_chars}字）を下回っています。")
     if max_chars is not None and doc.char_count > max_chars:
         gate_issues.append(f"文字数（{doc.char_count}字）が上限（{max_chars}字）を超えています。")
+    if must_include:
+        lower_raw = doc.raw_text.lower()
+        for req in must_include:
+            # Support OR alternatives separated by "|" (e.g., "明日|翌日")
+            alts = [a.strip().lower() for a in req.split("|") if a.strip()]
+            if alts and not any(a in lower_raw for a in alts):
+                gate_issues.append(f"必須情報（{req}）が含まれていません。")
+
     quality_gate = QualityGateResult(passed=len(gate_issues) == 0, issues=gate_issues, source="local")
 
-    # Normalization denominator: per 1,000 non-whitespace chars (JA) or per 1,000 words * 5 chars equiv (EN)
     norm_1k = max(doc.char_count, 100) / 1000.0
     all_findings: list[SpanFinding] = []
 
-    # Run language-specific pattern rules
     u1_rules = JA_U1_RULES if lang == "ja" else EN_U1_RULES
     u3_rules = JA_U3_RULES if lang == "ja" else EN_U3_RULES
     u1_counts, u1_findings = _apply_rules(u1_rules, doc)
@@ -157,9 +160,6 @@ def evaluate_document(
         )
         all_findings.extend(ja_res.findings)
 
-    # ------------------------------------------------------------------
-    # Criterion U1: 定番フレーズ・型・箇条書きへの頼りすぎ
-    # ------------------------------------------------------------------
     list_total = len(doc.bullet_items) + len(doc.numbered_items)
     headings_per_1k = round(len(doc.headings) / norm_1k, 2)
     lists_per_1k = round(list_total / norm_1k, 2)
@@ -169,7 +169,6 @@ def evaluate_document(
     u1_phrase_hits = sum(u1_counts.values())
     u1_phrases_per_1k = round(u1_phrase_hits / norm_1k, 2)
 
-    # Genre-aware layout penalty (tech allows normal headings/lists; email/casual/essay penalizes them)
     layout_penalty = 0.0
     if doc.bold_colon_items >= 2:
         layout_penalty += min(35.0, bold_colon_per_1k * 6.5)
@@ -204,7 +203,6 @@ def evaluate_document(
         if lists_per_1k > 8.0:
             layout_penalty += min(20.0, (lists_per_1k - 8.0) * 2.0)
     else:
-        # general / tech: only penalize extreme bold/list saturation
         if bold_per_1k > 15.0:
             layout_penalty += min(18.0, (bold_per_1k - 15.0) * 1.5)
 
@@ -227,9 +225,6 @@ def evaluate_document(
     u1_intensity = (u1_phrases_per_1k * 10.0) + (contrast_hits * 18.0) + layout_penalty
     u1_score, u1_intensity = _clamp_score(u1_intensity)
 
-    # ------------------------------------------------------------------
-    # Criterion U2: 言葉選びと文の長さの「単調さ」
-    # ------------------------------------------------------------------
     if lang == "ja":
         sent_lengths = [len(re.sub(r"\s+", "", s)) for s in doc.prose_sentences]
         all_words = [
@@ -260,7 +255,6 @@ def evaluate_document(
     mattr = compute_mattr(all_words, window=35 if lang == "ja" else 50)
 
     u2_intensity = 0.0
-    # Evaluate rhythm uniformity only when enough prose sentences exist (>= 4)
     if len(sent_lengths) >= 4:
         if sent_len_cv < 0.25:
             u2_intensity += 48.0
@@ -297,14 +291,10 @@ def evaluate_document(
 
     u2_score, u2_intensity = _clamp_score(u2_intensity)
 
-    # ------------------------------------------------------------------
-    # Criterion U3: よけいな愛想と「中身の薄さ」 (local heuristic; upgraded if LLM judge runs)
-    # ------------------------------------------------------------------
     sycophancy_hits = u3_counts.get("ja_sycophancy", 0) + u3_counts.get("en_sycophancy", 0)
     signpost_hits = u3_counts.get("ja_meta_signpost", 0) + u3_counts.get("en_meta_padding", 0)
     padding_hits = u3_counts.get("ja_abstract_padding", 0)
 
-    # Measure adjacent sentence content-word paraphrase/repetition overlap
     adj_overlaps: list[float] = []
     if lang == "ja" and ja_res:
         lemma_sets = [s for s in ja_res.content_lemmas_per_sent if len(s) >= 3]
@@ -407,16 +397,12 @@ def evaluate_document(
         ),
     }
 
-    # ------------------------------------------------------------------
-    # Japanese-Specific Criteria J1, J2, J3 (applied when language == "ja")
-    # ------------------------------------------------------------------
     if lang == "ja" and ja_res is not None:
         j1_counts, j1_findings = _apply_rules(JA_J1_RULES, doc)
         j2_counts, j2_findings = _apply_rules(JA_J2_RULES, doc)
         all_findings.extend(j1_findings)
         all_findings.extend(j2_findings)
 
-        # J1: 英語の直訳調（モノ主語・主語や接続詞の書きすぎ）
         inanim_hits = j1_counts.get("ja_inanimate_enable", 0)
         pron_hits = j1_counts.get("ja_pronoun_you_they", 0)
         j1_intensity = (
@@ -440,7 +426,6 @@ def evaluate_document(
             )
         j1_score, j1_intensity = _clamp_score(j1_intensity)
 
-        # J2: 漢字の名詞詰め込みと、助詞・文末のクセ
         metaphor_hits = j2_counts.get("ja_vague_metaphor", 0)
         redundant_able = j2_counts.get("ja_redundant_able", 0)
         j2_intensity = (
@@ -455,7 +440,6 @@ def evaluate_document(
         )
         j2_score, j2_intensity = _clamp_score(j2_intensity)
 
-        # J3: 敬語と「相手との距離感」のズレ
         sate_hits = len(JA_J3_SATE_ITADAKU_RE.findall(doc.stripped_code_text))
         stiff_hits = len(JA_J3_STIFF_HONORIFIC_RE.findall(doc.stripped_code_text))
         casual_hits = len(JA_J3_CASUAL_ENDING_RE.findall(doc.stripped_code_text))
@@ -617,7 +601,6 @@ def evaluate_document(
 
 
 def _extract_en_pos_templates(sentences: list[str]) -> list[str]:
-    """Lightweight coarse structural signature for English sentences (function words + affix classes)."""
     templates: list[str] = []
     for sent in sentences:
         words = [w.lower() for w in _EN_WORD_RE.findall(sent)[:12]]

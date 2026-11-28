@@ -1,29 +1,44 @@
-"""aislop: All-in-one evaluation toolkit for measuring AI-likeness in Japanese & English text."""
+"""aislop-eval: All-in-one generation, evaluation, leaderboard, and NiceGUI dashboard toolkit."""
 
 from __future__ import annotations
 
 from typing import Any
 
-from aislop.cli import evaluate_batch_records, run_cli
-from aislop.diversity import evaluate_homogenization
-from aislop.evaluator import evaluate_document
-from aislop.llm_judge import (
-    JudgeConfig,
-    apply_llm_judge_to_document,
-    judge_pairwise_position_swapped,
+from aislop_eval.benchmark import (
+    DATASET_CATALOG,
+    LeaderboardStore,
+    get_dataset_tasks,
+    list_datasets_metadata,
+    load_tasks_from_file,
+    run_generation_benchmark,
 )
-from aislop.models import (
+from aislop_eval.cli import evaluate_batch_records, run_cli
+from aislop_eval.core import (
     CorpusReport,
     CriterionScore,
     DocumentReport,
+    EvalTask,
     Genre,
     Language,
+    LeaderboardEntry,
     QualityGateResult,
     SpanFinding,
+    evaluate_document,
+    evaluate_homogenization,
 )
-from aislop.report import (
+from aislop_eval.llm import (
+    GenerationResult,
+    JudgeConfig,
+    ModelEndpointConfig,
+    apply_llm_judge_to_document,
+    generate_text_from_api,
+    judge_pairwise_position_swapped,
+)
+from aislop_eval.reporting import (
     generate_blind_human_sheet,
     render_json_report,
+    render_leaderboard_markdown,
+    render_leaderboard_terminal,
     render_markdown_report,
     render_terminal_report,
 )
@@ -31,10 +46,16 @@ from aislop.report import (
 __all__ = [
     "CorpusReport",
     "CriterionScore",
+    "DATASET_CATALOG",
     "DocumentReport",
+    "EvalTask",
+    "GenerationResult",
     "Genre",
     "JudgeConfig",
     "Language",
+    "LeaderboardEntry",
+    "LeaderboardStore",
+    "ModelEndpointConfig",
     "QualityGateResult",
     "SpanFinding",
     "compare_texts",
@@ -42,10 +63,17 @@ __all__ = [
     "evaluate_homogenization",
     "evaluate_text",
     "generate_blind_human_sheet",
+    "generate_text_from_api",
+    "get_dataset_tasks",
+    "list_datasets_metadata",
+    "load_tasks_from_file",
     "main",
     "render_json_report",
+    "render_leaderboard_markdown",
+    "render_leaderboard_terminal",
     "render_markdown_report",
     "render_terminal_report",
+    "run_generation_benchmark",
 ]
 
 
@@ -57,15 +85,16 @@ def evaluate_text(
     genre: Genre = "general",
     audience: str = "",
     task_prompt: str = "",
+    must_include: list[str] | None = None,
     judge_config: JudgeConfig | None = None,
 ) -> DocumentReport:
-    """Evaluate a single text across U1-U3 (and J1-J3 when Japanese)."""
     report = evaluate_document(
         text,
         doc_id=doc_id,
         language=language,
         genre=genre,
         audience=audience,
+        must_include=must_include,
     )
     if judge_config is not None:
         report = apply_llm_judge_to_document(
@@ -86,7 +115,6 @@ def evaluate_batch(
     task_prompt: str = "",
     judge_config: JudgeConfig | None = None,
 ) -> CorpusReport:
-    """Evaluate multiple outputs including Criterion U4 (collective homogenization)."""
     records: list[dict[str, Any]] = []
     for idx, item in enumerate(texts, start=1):
         if isinstance(item, str):
@@ -123,7 +151,6 @@ def compare_texts(
     task_prompt: str = "",
     judge_config: JudgeConfig | None = None,
 ) -> CorpusReport:
-    """Compare two texts side-by-side (with optional position-swapped LLM judge)."""
     corpus = evaluate_batch_records(
         [{"id": id_a, "text": text_a}, {"id": id_b, "text": text_b}],
         language=language,

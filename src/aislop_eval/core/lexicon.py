@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from aislop.models import Severity
+from aislop_eval.core.models import Severity
 
 
 @dataclass(frozen=True)
@@ -33,11 +33,6 @@ def _compile_rules(raw: list[tuple[str, str, str, str, str, str, Severity]], fla
         for r_id, c_id, label, pat, msg, sug, sev in raw
     ]
 
-
-# ---------------------------------------------------------------------------
-# Universal 1 (U1): Excess Vocabulary, Contrastive Templates, Stock Closings
-# Grounded in Kobak et al. (2025), Shaib et al. (2024), Russell et al. (2025)
-# ---------------------------------------------------------------------------
 
 EN_U1_RULES = _compile_rules(
     [
@@ -117,12 +112,6 @@ JA_U1_RULES = _compile_rules(
     flags=re.MULTILINE,
 )
 
-
-# ---------------------------------------------------------------------------
-# Universal 3 (U3): Sycophancy, Meta-Signposting & Empty Padding
-# Grounded in Sharma et al. (ICLR 2024) & Shaib et al. (2025)
-# ---------------------------------------------------------------------------
-
 EN_U3_RULES = _compile_rules(
     [
         (
@@ -191,12 +180,6 @@ JA_U3_RULES = _compile_rules(
     ]
 )
 
-
-# ---------------------------------------------------------------------------
-# Japanese 1 (J1): English Translationese (Inanimate Subject + Enablement)
-# Grounded in Baker (1993), Volansky et al. (2015), Japanese translationese studies
-# ---------------------------------------------------------------------------
-
 JA_J1_RULES = _compile_rules(
     [
         (
@@ -223,11 +206,6 @@ JA_J1_RULES = _compile_rules(
     ]
 )
 
-
-# ---------------------------------------------------------------------------
-# Japanese 2 (J2): Vague Metaphor Verbs & Redundant Verbal Endings
-# ---------------------------------------------------------------------------
-
 JA_J2_RULES = _compile_rules(
     [
         (
@@ -250,17 +228,11 @@ JA_J2_RULES = _compile_rules(
             r"することができ(?:ます|る|るように)|"
             r"を行うことが(?:でき|可能))",
             "『〜できる／〜できます』で済む箇所が回りくどく引き伸ばされています。",
-            "シンプルに『〜できます』『〜できます』へ短縮します。",
+            "シンプルに『〜できます』『〜できる』へ短縮します。",
             "warning",
         ),
     ]
 )
-
-
-# ---------------------------------------------------------------------------
-# Japanese 3 (J3): Honorific Overuse & Audience Distance Mismatches
-# Grounded in Gao et al. (PLOS ONE 2026), Chen et al. (2025), Takamatsu et al. (2026)
-# ---------------------------------------------------------------------------
 
 JA_J3_SATE_ITADAKU_RE = re.compile(r"させていただ(?:き|く|いて|けます)")
 

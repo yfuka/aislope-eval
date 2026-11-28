@@ -5,13 +5,11 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-from aislop.models import Language
+from aislop_eval.core.models import Language
 
-# Fenced code blocks (``` or ~~~)
 _FENCED_CODE_RE = re.compile(r"^(?:```|~~~).*?^(?:```|~~~)[^\n]*$", re.MULTILINE | re.DOTALL)
 _INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 
-# Structural Markdown patterns (evaluated ONLY outside fenced code blocks)
 _HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+(.+?)\s*$", re.MULTILINE)
 _BULLET_LINE_RE = re.compile(r"^\s*(?:[-*+]|[・●◆▪▸▶✅🔹※★☆])\s+(.+)$", re.MULTILINE)
 _NUMBERED_LINE_RE = re.compile(r"^\s*\d+[.)．]\s+(.+)$", re.MULTILINE)
@@ -19,26 +17,22 @@ _TABLE_LINE_RE = re.compile(r"^\s*\|.+\|\s*$", re.MULTILINE)
 _BLOCKQUOTE_LINE_RE = re.compile(r"^\s*>\s*(.+)$", re.MULTILINE)
 _HR_LINE_RE = re.compile(r"^\s*(?:---+|\*\*\*+|___+)\s*$", re.MULTILINE)
 
-# Bold spans and "- **Label**: explanation" LLM formatting tell
 _BOLD_SPAN_RE = re.compile(r"\*\*([^*\n]+)\*\*")
 _BOLD_COLON_ITEM_RE = re.compile(
     r"^\s*(?:[-*+]|[・●◆]|\d+[.)．])\s*\*\*[^*\n]{1,40}\*\*\s*[:：\-—]",
     re.MULTILINE,
 )
 
-# Em-dash and Emoji (explicitly excluding U+FE00-U+FE0F variation selectors!)
 _EM_DASH_RE = re.compile(r"[—–―]")
 _EMOJI_RE = re.compile(
     "[\U0001F300-\U0001F9FF\U00002702-\U000027B0\U0001FA00-\U0001FAFF"
     "\U00002600-\U000026FF\U0001F000-\U0001F02F]"
 )
 
-# Japanese / Latin character scripts
 _JA_KANA_RE = re.compile(r"[\u3040-\u309F\u30A0-\u30FF]")
 _CJK_RE = re.compile(r"[\u4E00-\u9FFF]")
 _EN_WORD_RE = re.compile(r"[A-Za-z]+(?:'[A-Za-z]+)?")
 
-# English abbreviations to protect during sentence splitting
 _EN_ABBREV_RE = re.compile(
     r"\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|vs|etc|Fig|Eq|No|Vol|pp|al|e\.g|i\.e)\.",
     re.IGNORECASE,
@@ -47,8 +41,6 @@ _EN_ABBREV_RE = re.compile(
 
 @dataclass
 class ParsedDocument:
-    """Structured decomposition of an input text separating layout from pure prose."""
-
     raw_text: str
     stripped_code_text: str
     language: Language
@@ -68,7 +60,6 @@ class ParsedDocument:
     word_count: int = 0
 
     def line_number_at(self, char_index: int) -> int:
-        """1-based line number for a character offset in stripped_code_text / raw_text."""
         lo, hi = 0, len(self.line_offsets) - 1
         while lo <= hi:
             mid = (lo + hi) // 2
@@ -80,7 +71,6 @@ class ParsedDocument:
 
 
 def detect_language(text: str) -> Language:
-    """Detect whether text is primarily Japanese ('ja') or English ('en')."""
     cleaned = _FENCED_CODE_RE.sub(" ", text)
     kana_count = len(_JA_KANA_RE.findall(cleaned))
     cjk_count = len(_CJK_RE.findall(cleaned))
@@ -91,8 +81,6 @@ def detect_language(text: str) -> Language:
 
 
 def _mask_fenced_code(text: str) -> str:
-    """Replace fenced code blocks with newline-preserving spaces so line numbers stay exact."""
-
     def _repl(match: re.Match[str]) -> str:
         block = match.group(0)
         return "".join("\n" if ch == "\n" else " " for ch in block)
@@ -101,7 +89,6 @@ def _mask_fenced_code(text: str) -> str:
 
 
 def _strip_markdown_inline(text: str) -> str:
-    """Strip inline Markdown markers (links, bold, inline code) to get clean prose."""
     text = _INLINE_CODE_RE.sub(lambda m: m.group(0)[1:-1], text)
     text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
     text = re.sub(r"\*\*([^*\n]+)\*\*", r"\1", text)
@@ -110,24 +97,19 @@ def _strip_markdown_inline(text: str) -> str:
 
 
 def split_sentences(paragraph: str, language: Language) -> list[str]:
-    """Split a pure prose paragraph into sentences without splitting on code/headings."""
     cleaned = _strip_markdown_inline(paragraph)
     if not cleaned:
         return []
 
     if language == "ja":
-        # Replace newlines inside a single paragraph with nothing for JA prose
         compact = re.sub(r"\s*\n\s*", "", cleaned)
-        # Split after 。！？!? while keeping closing quotes/brackets attached
         parts = re.split(r"(?<=[。！？!?])(?![」』）)】\]])", compact)
         expanded: list[str] = []
         for part in parts:
-            # Also split after 。」 or ！」
             sub = re.split(r"(?<=[。！？!?][」』）)】\]])", part)
             expanded.extend(sub)
         return [s.strip() for s in expanded if len(s.strip()) >= 2]
 
-    # English sentence splitting
     compact = re.sub(r"\s+", " ", cleaned)
     protected = _EN_ABBREV_RE.sub(lambda m: m.group(0).replace(".", "<DOT>"), compact)
     raw_sents = re.split(r"(?<=[.!?])\s+(?=[A-Z\"'(\[])", protected)
@@ -139,7 +121,6 @@ def split_sentences(paragraph: str, language: Language) -> list[str]:
 
 
 def parse_document(text: str, language: Language | None = None) -> ParsedDocument:
-    """Parse raw text/Markdown into structural metrics and pure prose sentences."""
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
     lang = language or detect_language(normalized)
     masked = _mask_fenced_code(normalized)
@@ -157,7 +138,6 @@ def parse_document(text: str, language: Language | None = None) -> ParsedDocumen
     em_dash_count = len(_EM_DASH_RE.findall(masked))
     emoji_count = len(_EMOJI_RE.findall(masked))
 
-    # Extract prose-only blocks (excluding headings, lists, tables, blockquotes, horizontal rules)
     prose_lines: list[str] = []
     for line in masked.split("\n"):
         stripped = line.strip()
@@ -190,8 +170,6 @@ def parse_document(text: str, language: Language | None = None) -> ParsedDocumen
             prose_sentences.extend(sents)
             prose_paragraph_sent_counts.append(len(sents))
 
-    # Fallback: if the entire document is bullet points with zero prose paragraphs,
-    # also collect sentences from list items for sentence-level rhythm inspection
     if not prose_sentences and (bullet_items or numbered_items):
         for item in bullet_items + numbered_items:
             sents = split_sentences(item, lang)

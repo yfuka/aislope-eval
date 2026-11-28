@@ -9,9 +9,8 @@ from functools import lru_cache
 
 from sudachipy import Dictionary, SplitMode
 
-from aislop.models import SpanFinding
+from aislop_eval.core.models import SpanFinding
 
-# Small combining katakana do NOT count as an independent mora (e.g., キャ = 1 mora, シャ = 1 mora)
 _SMALL_KATAKANA = frozenset("ァィゥェォャュョヮヵヶぁぃぅぇぉゃゅょゎ")
 _KATAKANA_MORA_RE = re.compile(r"[\u30A1-\u30F6ー]")
 _KANJI_RUN_RE = re.compile(r"[\u4E00-\u9FFF]{6,}")
@@ -44,12 +43,10 @@ _DEMONSTRATIVE_PRONOUNS = frozenset({"これ", "それ", "あれ", "これら", 
 
 @lru_cache(maxsize=1)
 def get_tokenizer():
-    """Return a cached Sudachi tokenizer instance (core dictionary)."""
     return Dictionary(dict="core").tokenizer()
 
 
 def count_morae(katakana_reading: str) -> int:
-    """Count Japanese phonological morae from a Katakana reading string."""
     morae = 0
     for ch in katakana_reading:
         if ch in _SMALL_KATAKANA:
@@ -61,8 +58,6 @@ def count_morae(katakana_reading: str) -> int:
 
 @dataclass
 class JapaneseAnalysisResult:
-    """Detailed morphological and rhythmic metrics for a Japanese document."""
-
     token_count: int = 0
     content_word_count: int = 0
     noun_ratio: float = 0.0
@@ -89,7 +84,6 @@ class JapaneseAnalysisResult:
 
 
 def _classify_sentence_ending(morphemes: list) -> tuple[str, str]:
-    """Return (ending_signature, politeness_style: 'polite'|'plain'|'other') for a sentence."""
     meaningful = [
         m for m in morphemes if m.part_of_speech()[0] not in ("補助記号", "記号", "空白")
     ]
@@ -103,7 +97,6 @@ def _classify_sentence_ending(morphemes: list) -> tuple[str, str]:
     last_norm = last.normalized_form()
     last_surf = last.surface()
 
-    # Check polite endings (です / ます / でした / ました / ません)
     if any(
         surfaces.endswith(sfx)
         for sfx in ("ます", "ました", "ません", "ましょう", "です", "でした", "でしょう", "ございます")
@@ -120,7 +113,6 @@ def _classify_sentence_ending(morphemes: list) -> tuple[str, str]:
             return ("〜です", "polite")
         return ("丁寧その他", "polite")
 
-    # Check plain endings (だ / である / た / る / い / 体言止め)
     if surfaces.endswith("である") or surfaces.endswith("であった"):
         return ("〜である", "plain")
     if last_surf in ("だ", "た") or last_pos in ("動詞", "形容詞", "助動詞"):
@@ -138,7 +130,6 @@ def analyze_japanese_prose(
     char_count: int,
     line_lookup_fn,
 ) -> JapaneseAnalysisResult:
-    """Run Sudachi morphological analysis on Japanese sentences and full stripped text."""
     tokenizer = get_tokenizer()
     scale_1k = max(char_count, 1) / 1000.0
 
@@ -160,7 +151,6 @@ def analyze_japanese_prose(
     content_lemmas_per_sent: list[set[str]] = []
     findings: list[SpanFinding] = []
 
-    # Check 6+ consecutive Kanji runs in stripped_code_text
     kanji_matches = list(_KANJI_RUN_RE.finditer(stripped_code_text))
     long_kanji_count = len(kanji_matches)
     for m in kanji_matches[:3]:
@@ -177,7 +167,6 @@ def analyze_japanese_prose(
             )
         )
 
-    # Analyze each prose sentence
     search_cursor = 0
     for sent in prose_sentences:
         sent_pos = stripped_code_text.find(sent[: min(12, len(sent))], search_cursor)
@@ -195,7 +184,6 @@ def analyze_japanese_prose(
         sent_pos_seq: list[str] = []
         sent_lemmas: set[str] = set()
 
-        # Check sentence-initial logical connective
         first_meaningful = next(
             (m for m in morphemes if m.part_of_speech()[0] not in ("補助記号", "空白", "記号")),
             None,
@@ -206,7 +194,6 @@ def analyze_japanese_prose(
             if first_pos == "接続詞" or first_surf in _LOGICAL_CONNECTIVES:
                 initial_connective_sents += 1
 
-        # Detect "名詞 + の + 名詞 + の + 名詞" chains & doubled case particles in clauses
         clause_particles: list[str] = []
         no_chain_words: list[str] = []
         expecting_no = False
@@ -224,11 +211,9 @@ def analyze_japanese_prose(
 
             sent_morae += count_morae(reading if reading and reading != "*" else surf)
 
-            # Content word ratios (Reinhart et al. 2025 nominalization in Japanese)
             if pos0 == "名詞":
                 noun_count += 1
                 sent_lemmas.add(norm)
-                # Sahen-capable noun NOT immediately followed by する/できる
                 if "サ変" in pos2:
                     next_norm = (
                         morphemes[idx + 1].normalized_form() if idx + 1 < len(morphemes) else ""
@@ -245,7 +230,6 @@ def analyze_japanese_prose(
                 elif norm in _DEMONSTRATIVE_PRONOUNS or surf in _DEMONSTRATIVE_PRONOUNS:
                     demo_pronoun_count += 1
 
-            # Track "名詞 + の + 名詞 + の + 名詞" chain
             if pos0 in ("名詞", "接尾辞") and not expecting_no:
                 if no_chain_words:
                     no_chain_words.append(surf)
@@ -253,7 +237,6 @@ def analyze_japanese_prose(
                     no_chain_words = [surf]
                 expecting_no = True
             elif pos0 == "名詞" and expecting_no and no_chain_words:
-                # Compound noun continuation (e.g., 業務 + 効率化 before の)
                 no_chain_words[-1] += surf
             elif pos0 == "助詞" and surf == "の" and expecting_no:
                 expecting_no = False
@@ -277,7 +260,6 @@ def analyze_japanese_prose(
                 no_chain_words = []
                 expecting_no = False
 
-            # Track doubled case particles within a single comma-delimited clause
             if surf in ("、", "，", ","):
                 clause_particles = []
             elif pos0 == "助詞" and pos1 == "格助詞" and surf in ("が", "を", "に", "で"):
@@ -286,7 +268,6 @@ def analyze_japanese_prose(
         if len(no_chain_words) >= 3:
             noun_no_chain_count += 1
 
-        # Count clauses where the exact same case particle repeats 3+ times without a comma
         for p in ("が", "を", "に"):
             if clause_particles.count(p) >= 3:
                 doubled_particle_count += 1
@@ -302,7 +283,6 @@ def analyze_japanese_prose(
         pos_templates.append("-".join(sent_pos_seq[:12]))
         content_lemmas_per_sent.append(sent_lemmas)
 
-    # Compute rhythm & ending streak statistics
     mora_mean = round(statistics.mean(mora_counts), 2) if mora_counts else 0.0
     mora_cv = (
         round(statistics.stdev(mora_counts) / mora_mean, 3)

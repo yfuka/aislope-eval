@@ -1,4 +1,4 @@
-"""Data models for AI-likeness evaluation reports."""
+"""Data models for tasks, evaluation reports, and leaderboard entries."""
 
 from __future__ import annotations
 
@@ -21,6 +21,25 @@ def score_to_grade(score: float) -> Grade:
 
 
 @dataclass
+class EvalTask:
+    """A benchmark generation prompt task with genre, interpersonal context, and constraints."""
+
+    task_id: str
+    prompt: str
+    genre: Genre = "general"
+    subgenre: str = ""
+    pair_group: str = ""
+    audience: str = ""
+    language: Language | None = None
+    must_include: list[str] = field(default_factory=list)
+    min_chars: int | None = None
+    max_chars: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
 class SpanFinding:
     """A concrete span in the text exhibiting an AI-like pattern."""
 
@@ -39,7 +58,7 @@ class SpanFinding:
 
 @dataclass
 class QualityGateResult:
-    """Prerequisite check (length constraints, empty text, LLM factuality/instruction check)."""
+    """Prerequisite check (length constraints, required facts, instruction compliance)."""
 
     passed: bool = True
     issues: list[str] = field(default_factory=list)
@@ -58,7 +77,7 @@ class CriterionScore:
     scope: Literal["universal", "japanese", "corpus"]
     score: float
     grade: Grade
-    slop_intensity: float  # 0.0 (none) to 100.0 (severe)
+    slop_intensity: float
     source: Literal["local", "llm_judge", "hybrid"]
     summary: str
     metrics: dict[str, Any] = field(default_factory=dict)
@@ -86,6 +105,7 @@ class DocumentReport:
     raw_metrics: dict[str, Any] = field(default_factory=dict)
     findings: list[SpanFinding] = field(default_factory=list)
     llm_judge: dict[str, Any] | None = None
+    generation_meta: dict[str, Any] | None = None
 
     @property
     def min_criterion_score(self) -> float:
@@ -100,7 +120,7 @@ class DocumentReport:
         return round(sum(c.score for c in self.criteria.values()) / len(self.criteria), 2)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "doc_id": self.doc_id,
             "language": self.language,
             "genre": self.genre,
@@ -124,6 +144,9 @@ class DocumentReport:
             "findings": [f.to_dict() for f in self.findings],
             "llm_judge": self.llm_judge,
         }
+        if self.generation_meta is not None:
+            payload["generation_meta"] = self.generation_meta
+        return payload
 
 
 @dataclass
@@ -134,12 +157,73 @@ class CorpusReport:
     homogenization: CriterionScore | None = None
     corpus_metrics: dict[str, Any] = field(default_factory=dict)
     pairwise_comparison: dict[str, Any] | None = None
+    model_summaries: dict[str, dict[str, Any]] | None = None
+    dataset_name: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
+            "dataset_name": self.dataset_name,
             "document_count": len(self.documents),
             "homogenization": self.homogenization.to_dict() if self.homogenization else None,
             "corpus_metrics": self.corpus_metrics,
             "pairwise_comparison": self.pairwise_comparison,
             "documents": [d.to_dict() for d in self.documents],
         }
+        if self.model_summaries is not None:
+            payload["model_summaries"] = self.model_summaries
+        return payload
+
+
+@dataclass
+class LeaderboardEntry:
+    """Persistent benchmark record for a single model run."""
+
+    entry_id: str
+    recorded_at: str
+    dataset: str
+    trials: int
+    temperature: float
+    judge_used: str
+    model_label: str
+    provider: str
+    model_name: str
+    document_count: int
+    quality_gate_pass_rate: float
+    criterion_means: dict[str, float]
+    u4_homogenization_score: float | None
+    mean_chars: float
+    mean_latency_ms: int
+    notes: str = ""
+
+    @property
+    def reference_mean(self) -> float:
+        vals = list(self.criterion_means.values())
+        if self.u4_homogenization_score is not None:
+            vals.append(self.u4_homogenization_score)
+        return round(sum(vals) / len(vals), 2) if vals else 0.0
+
+    def weighted_score(self, weights: dict[str, float]) -> float:
+        total_w = 0.0
+        acc = 0.0
+        for cid, w in weights.items():
+            if w <= 0:
+                continue
+            val: float | None = None
+            if cid == "U4":
+                val = self.u4_homogenization_score
+            elif cid in self.criterion_means:
+                val = self.criterion_means[cid]
+            if val is not None:
+                acc += val * w
+                total_w += w
+        return round(acc / total_w, 2) if total_w > 0 else self.reference_mean
+
+    def to_dict(self) -> dict[str, Any]:
+        d = asdict(self)
+        d["reference_mean"] = self.reference_mean
+        return d
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> LeaderboardEntry:
+        clean = {k: v for k, v in data.items() if k != "reference_mean"}
+        return cls(**clean)

@@ -1,0 +1,539 @@
+"""Command-line interface for aislop-eval."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+from rich.console import Console
+
+from aislop_eval.benchmark.datasets import (
+    DATASET_CATALOG,
+    get_dataset_tasks,
+    list_datasets_metadata,
+    load_tasks_from_file,
+)
+from aislop_eval.benchmark.leaderboard import (
+    DEFAULT_LEADERBOARD_PATH,
+    LeaderboardStore,
+    sort_leaderboard,
+)
+from aislop_eval.benchmark.runner import run_generation_benchmark
+from aislop_eval.core.diversity import evaluate_homogenization
+from aislop_eval.core.evaluator import evaluate_document
+from aislop_eval.core.models import CorpusReport, DocumentReport, EvalTask, Genre, Language
+from aislop_eval.llm.judge import (
+    JudgeConfig,
+    apply_llm_judge_to_document,
+    judge_pairwise_position_swapped,
+)
+from aislop_eval.llm.providers import ModelEndpointConfig
+from aislop_eval.reporting.human_sheet import generate_blind_human_sheet
+from aislop_eval.reporting.markdown import (
+    render_json_report,
+    render_leaderboard_markdown,
+    render_markdown_report,
+)
+from aislop_eval.reporting.terminal import (
+    render_datasets_terminal,
+    render_leaderboard_terminal,
+    render_terminal_report,
+)
+
+SUBCOMMANDS = ("check", "run", "compare", "leaderboard", "datasets", "sheet", "web")
+
+
+def _configure_utf8_stdio() -> None:
+    for stream_name in ("stdout", "stderr"):
+        stream = getattr(sys, stream_name, None)
+        if stream is not None and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8")
+            except Exception:
+                pass
+
+
+def _load_inputs(
+    targets: list[str],
+    inline_text: str | None,
+    text_field: str = "text",
+) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+
+    if inline_text is not None:
+        records.append({"id": "inline_text", "text": inline_text})
+
+    for target in targets:
+        if target == "-":
+            stdin_data = sys.stdin.read()
+            records.append({"id": "stdin", "text": stdin_data})
+            continue
+
+        path = Path(target)
+        if not path.exists():
+            raise FileNotFoundError(f"入力ファイルが見つかりません: {target}")
+
+        if path.is_dir():
+            for child in sorted(path.rglob("*")):
+                if child.is_file() and child.suffix.lower() in (".md", ".txt"):
+                    records.append(
+                        {
+                            "id": str(child.relative_to(path)),
+                            "text": child.read_text(encoding="utf-8"),
+                        }
+                    )
+        elif path.suffix.lower() == ".jsonl":
+            for idx, raw_line in enumerate(
+                path.read_text(encoding="utf-8").splitlines(), start=1
+            ):
+                if not raw_line.strip():
+                    continue
+                obj = json.loads(raw_line)
+                txt = obj.get(text_field) or obj.get("response") or obj.get("output") or ""
+                doc_id = str(obj.get("id") or obj.get("doc_id") or f"{path.stem}#{idx}")
+                records.append(
+                    {
+                        "id": doc_id,
+                        "text": str(txt),
+                        "genre": obj.get("genre"),
+                        "audience": obj.get("audience"),
+                        "prompt": obj.get("prompt"),
+                    }
+                )
+        else:
+            records.append(
+                {
+                    "id": path.name,
+                    "text": path.read_text(encoding="utf-8"),
+                }
+            )
+
+    if not records:
+        raise ValueError("評価対象のテキストが指定されていません（ファイルパスまたは --text を指定してください）。")
+    return records
+
+
+def evaluate_batch_records(
+    records: list[dict[str, Any]],
+    *,
+    language: Language | None = None,
+    genre: Genre = "general",
+    audience: str = "",
+    task_prompt: str = "",
+    min_chars: int | None = None,
+    max_chars: int | None = None,
+    judge_config: JudgeConfig | None = None,
+) -> CorpusReport:
+    docs: list[DocumentReport] = []
+    raw_texts: list[str] = []
+
+    for rec in records:
+        txt = str(rec["text"])
+        rec_genre: Genre = rec.get("genre") or genre
+        rec_aud = str(rec.get("audience") or audience)
+        rec_prompt = str(rec.get("prompt") or task_prompt)
+
+        doc_rep = evaluate_document(
+            txt,
+            doc_id=str(rec["id"]),
+            language=language,
+            genre=rec_genre,
+            audience=rec_aud,
+            min_chars=min_chars,
+            max_chars=max_chars,
+        )
+        if judge_config is not None:
+            doc_rep = apply_llm_judge_to_document(
+                txt,
+                doc_rep,
+                judge_config,
+                task_prompt=rec_prompt,
+            )
+        docs.append(doc_rep)
+        raw_texts.append(txt)
+
+    homogenization = None
+    corpus_metrics: dict[str, Any] = {}
+    if len(docs) >= 2:
+        homogenization, corpus_metrics = evaluate_homogenization(docs, raw_texts)
+
+    return CorpusReport(
+        documents=docs,
+        homogenization=homogenization,
+        corpus_metrics=corpus_metrics,
+    )
+
+
+def _add_judge_and_output_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--judge",
+        choices=["auto", "gemini", "openai", "anthropic", "ollama"],
+        default=None,
+        help="オプションでLLM自動採点を有効化（中身の薄さ・直訳調・距離感も統合採点）",
+    )
+    parser.add_argument("--judge-model", default=None, help="LLM採点に使うモデル名")
+    parser.add_argument("--judge-base-url", default=None, help="LLM採点用のカスタムエンドポイントURL")
+    parser.add_argument(
+        "--format",
+        choices=["terminal", "json", "markdown"],
+        default="terminal",
+        help="レポート出力形式（既定: terminal）",
+    )
+    parser.add_argument("-o", "--output", default=None, help="レポートの保存先ファイルパス")
+
+
+def _add_context_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--lang",
+        choices=["auto", "ja", "en"],
+        default="auto",
+        help="対象言語（既定: auto 自動判定）",
+    )
+    parser.add_argument(
+        "--genre",
+        choices=["general", "tech", "business_email", "casual", "essay"],
+        default="general",
+        help="想定ジャンル（箇条書き許容度や敬語チェックの基準を調整）",
+    )
+    parser.add_argument(
+        "--audience",
+        default="",
+        help="想定する相手・場面（例: '親しい同僚へのチャット', '取引先への納期変更連絡'）",
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="aislop-eval",
+        description="出力の『AIっぽさ』を生成・評価・リーダーボード管理・Web可視化するオールインワン基盤",
+    )
+    sub = parser.add_subparsers(dest="command")
+
+    # 1. check
+    p_check = sub.add_parser("check", help="既存のテキスト・ファイル・JSONLの『AIっぽさ』を評価する")
+    p_check.add_argument("targets", nargs="*", help="評価対象ファイル（.md/.txt/.jsonl）、ディレクトリ、または '-'")
+    p_check.add_argument("-t", "--text", default=None, help="直接評価するテキスト文字列")
+    p_check.add_argument("--text-field", default="text", help="JSONL入力時の本文キー名")
+    p_check.add_argument("--prompt", default="", help="元の指示プロンプト")
+    p_check.add_argument("--min-chars", type=int, default=None, help="前提条件の最小文字数")
+    p_check.add_argument("--max-chars", type=int, default=None, help="前提条件の最大文字数")
+    p_check.add_argument("--fail-under", type=float, default=None, help="基準スコア下限（CI用）")
+    _add_context_args(p_check)
+    _add_judge_and_output_args(p_check)
+
+    # 2. run
+    p_run = sub.add_parser("run", help="モデルAPIで文章を生成し、評価・リーダーボード記録を行う")
+    p_run.add_argument(
+        "-m",
+        "--target",
+        action="append",
+        required=True,
+        help="生成対象モデル（複数回指定可。例: gemini:gemini-2.5-flash, openai:gpt-4o-mini, ollama:qwen2.5:7b）",
+    )
+    p_run.add_argument(
+        "-d",
+        "--dataset",
+        default=None,
+        help=f"評価データセット名 ({', '.join(DATASET_CATALOG.keys())}) または .jsonl ファイルパス",
+    )
+    p_run.add_argument("--preset", default=None, help="--dataset の別名（互換用）")
+    p_run.add_argument("--prompts", default=None, help="自作タスク定義 .jsonl / .json パス")
+    p_run.add_argument("-p", "--prompt", default=None, help="単発で生成・評価するプロンプト文字列")
+    p_run.add_argument("-n", "--trials", type=int, default=1, help="1課題あたりの反復生成回数")
+    p_run.add_argument("--temperature", type=float, default=0.7, help="生成時のTemperature")
+    p_run.add_argument("--max-tokens", type=int, default=1024, help="最大生成トークン数")
+    p_run.add_argument("--system-prompt", default="", help="生成モデルに渡すシステムプロンプト")
+    p_run.add_argument("--base-url", default=None, help="生成モデルのカスタムURL")
+    p_run.add_argument("--api-key-env", default=None, help="APIキー環境変数名の指定")
+    p_run.add_argument("--save-outputs", default=None, help="生成テキストを保存する .jsonl パス")
+    p_run.add_argument(
+        "--no-leaderboard",
+        action="store_true",
+        help="リーダーボード（results/leaderboard.json）への自動記録を無効化する",
+    )
+    p_run.add_argument("--leaderboard-file", default=str(DEFAULT_LEADERBOARD_PATH), help="リーダーボード保存先JSON")
+    p_run.add_argument("--notes", default="", help="リーダーボードに残すメモ")
+    _add_context_args(p_run)
+    _add_judge_and_output_args(p_run)
+
+    # 3. compare
+    p_cmp = sub.add_parser("compare", help="2つのテキストを基準別に横並び比較する")
+    p_cmp.add_argument("file_a", help="比較元ファイル A")
+    p_cmp.add_argument("file_b", help="比較先ファイル B")
+    p_cmp.add_argument("--prompt", default="", help="元の指示プロンプト")
+    _add_context_args(p_cmp)
+    _add_judge_and_output_args(p_cmp)
+
+    # 4. leaderboard
+    p_lb = sub.add_parser("leaderboard", help="保存済みモデル評価リーダーボードを表示・書き出す")
+    p_lb.add_argument("--dataset", default="all", help="データセット名で絞り込み（既定: all）")
+    p_lb.add_argument(
+        "--sort-by",
+        choices=["mean", "gate", "U1", "U2", "U3", "U4", "J1", "J2", "J3"],
+        default="mean",
+        help="並び替え基準列（既定: mean）",
+    )
+    p_lb.add_argument("--leaderboard-file", default=str(DEFAULT_LEADERBOARD_PATH), help="リーダーボードJSONパス")
+    p_lb.add_argument("--format", choices=["terminal", "markdown", "json"], default="terminal")
+    p_lb.add_argument("-o", "--output", default=None, help="Markdown/JSONの出力先パス")
+
+    # 5. datasets
+    p_ds = sub.add_parser("datasets", help="組み込みの評価データセット一覧・課題内容を表示する")
+    p_ds.add_argument("name", nargs="?", default=None, help="詳細を表示するデータセット名（例: ja-core-24）")
+
+    # 6. sheet
+    p_sheet = sub.add_parser("sheet", help="人間評価用のブラインド（匿名・ランダム順）採点シートを生成する")
+    p_sheet.add_argument("targets", nargs="+", help="採点シートに含めるファイルまたはJSONL")
+    p_sheet.add_argument("--genre", default="general", help="想定ジャンル")
+    p_sheet.add_argument("--audience", default="", help="想定読者・関係性")
+    p_sheet.add_argument("--prompt", default="", help="元の依頼プロンプト")
+    p_sheet.add_argument("--seed", type=int, default=42, help="シャッフル用の乱数シード")
+    p_sheet.add_argument("-o", "--output", default="human_eval_sheet.md", help="シート出力先Markdown")
+    p_sheet.add_argument("--key-file", default="human_eval_key.json", help="匿名ID対応表JSON保存先")
+
+    # 7. web (NiceGUI)
+    p_web = sub.add_parser("web", help="NiceGUIによるインタラクティブWeb画面を起動する")
+    p_web.add_argument("--host", default="127.0.0.1", help="バインドホスト（既定: 127.0.0.1）")
+    p_web.add_argument("--port", type=int, default=8080, help="ポート番号（既定: 8080）")
+    p_web.add_argument("--open", action="store_true", help="起動時にブラウザを自動で開く")
+    p_web.add_argument("--leaderboard-file", default=str(DEFAULT_LEADERBOARD_PATH), help="リーダーボードJSONパス")
+
+    return parser
+
+
+def _write_or_print(corpus: CorpusReport, fmt: str, output_path: str | None) -> None:
+    if fmt == "json":
+        content = render_json_report(corpus)
+        if output_path:
+            Path(output_path).write_text(content, encoding="utf-8")
+        else:
+            print(content)
+    elif fmt == "markdown":
+        content = render_markdown_report(corpus)
+        if output_path:
+            Path(output_path).write_text(content, encoding="utf-8")
+        else:
+            print(content)
+    else:
+        render_terminal_report(corpus)
+        if output_path:
+            ext = Path(output_path).suffix.lower()
+            if ext == ".json":
+                Path(output_path).write_text(render_json_report(corpus), encoding="utf-8")
+            else:
+                Path(output_path).write_text(render_markdown_report(corpus), encoding="utf-8")
+
+
+def _build_judge_cfg(args: argparse.Namespace) -> JudgeConfig | None:
+    if not args.judge:
+        return None
+    return JudgeConfig(
+        provider=args.judge,
+        model=args.judge_model,
+        base_url=args.judge_base_url,
+    )
+
+
+def run_cli(argv: list[str] | None = None) -> int:
+    _configure_utf8_stdio()
+    args_list = list(sys.argv[1:] if argv is None else argv)
+
+    if args_list and args_list[0] not in (*SUBCOMMANDS, "-h", "--help"):
+        args_list = ["check", *args_list]
+
+    parser = build_parser()
+    if not args_list:
+        parser.print_help()
+        return 0
+
+    args = parser.parse_args(args_list)
+
+    try:
+        if args.command == "check":
+            lang: Language | None = None if args.lang == "auto" else args.lang
+            j_cfg = _build_judge_cfg(args)
+            records = _load_inputs(args.targets, args.text, text_field=args.text_field)
+            corpus = evaluate_batch_records(
+                records,
+                language=lang,
+                genre=args.genre,
+                audience=args.audience,
+                task_prompt=args.prompt,
+                min_chars=args.min_chars,
+                max_chars=args.max_chars,
+                judge_config=j_cfg,
+            )
+            _write_or_print(corpus, args.format, args.output)
+
+            if args.fail_under is not None:
+                threshold = float(args.fail_under)
+                for doc in corpus.documents:
+                    if not doc.quality_gate.passed or doc.min_criterion_score < threshold:
+                        return 1
+                if corpus.homogenization and corpus.homogenization.score < threshold:
+                    return 1
+            return 0
+
+        if args.command == "run":
+            lang = None if args.lang == "auto" else args.lang
+            tasks: list[EvalTask] = []
+            ds_name = "custom"
+
+            chosen_ds = args.dataset or args.preset
+            if chosen_ds:
+                ds_name, ds_tasks = get_dataset_tasks(chosen_ds)
+                tasks.extend(ds_tasks)
+            if args.prompts:
+                ds_name = Path(args.prompts).stem
+                tasks.extend(load_tasks_from_file(args.prompts))
+            if args.prompt:
+                tasks.append(
+                    EvalTask(
+                        task_id="prompt_01",
+                        prompt=args.prompt,
+                        genre=args.genre,
+                        audience=args.audience,
+                        language=lang,
+                    )
+                )
+            if not tasks:
+                raise ValueError(
+                    "評価課題が指定されていません。--dataset ja-core-24（または ja-quick-6 / en-core-12）や -p '...' を指定してください。"
+                )
+
+            target_cfgs = [
+                ModelEndpointConfig.from_target_spec(
+                    spec,
+                    base_url=args.base_url,
+                    api_key_env=args.api_key_env,
+                    temperature=args.temperature,
+                    max_tokens=args.max_tokens,
+                    system_prompt=args.system_prompt,
+                )
+                for spec in args.target
+            ]
+            j_cfg = _build_judge_cfg(args)
+            err_con = Console(stderr=True)
+            corpus = run_generation_benchmark(
+                target_cfgs,
+                tasks,
+                dataset_name=ds_name,
+                trials=args.trials,
+                judge_config=j_cfg,
+                save_outputs_path=args.save_outputs,
+                record_leaderboard=not args.no_leaderboard,
+                leaderboard_path=args.leaderboard_file,
+                notes=args.notes,
+                progress_callback=(
+                    (lambda msg: err_con.print(f"[dim]{msg}[/dim]"))
+                    if args.format == "terminal"
+                    else None
+                ),
+            )
+            _write_or_print(corpus, args.format, args.output)
+            return 0
+
+        if args.command == "compare":
+            lang = None if args.lang == "auto" else args.lang
+            j_cfg = _build_judge_cfg(args)
+            rec_a = _load_inputs([args.file_a], None)[0]
+            rec_b = _load_inputs([args.file_b], None)[0]
+
+            corpus = evaluate_batch_records(
+                [rec_a, rec_b],
+                language=lang,
+                genre=args.genre,
+                audience=args.audience,
+                task_prompt=args.prompt,
+                judge_config=j_cfg,
+            )
+            pw_info: dict[str, Any] = {"doc_a": rec_a["id"], "doc_b": rec_b["id"]}
+            if j_cfg is not None:
+                pw_info["llm_pairwise"] = judge_pairwise_position_swapped(
+                    str(rec_a["text"]),
+                    str(rec_b["text"]),
+                    j_cfg,
+                    genre=args.genre,
+                    audience=args.audience,
+                    task_prompt=args.prompt,
+                )
+            corpus.pairwise_comparison = pw_info
+            _write_or_print(corpus, args.format, args.output)
+            return 0
+
+        if args.command == "leaderboard":
+            store = LeaderboardStore(args.leaderboard_file)
+            entries = sort_leaderboard(
+                store.load_entries(dataset_filter=args.dataset),
+                sort_by=args.sort_by,
+            )
+            if args.format == "json":
+                out = json.dumps([e.to_dict() for e in entries], ensure_ascii=False, indent=2)
+                if args.output:
+                    Path(args.output).write_text(out, encoding="utf-8")
+                else:
+                    print(out)
+            elif args.format == "markdown":
+                out = render_leaderboard_markdown(entries)
+                if args.output:
+                    Path(args.output).write_text(out, encoding="utf-8")
+                else:
+                    print(out)
+            else:
+                render_leaderboard_terminal(entries, sort_by=args.sort_by)
+                if args.output:
+                    Path(args.output).write_text(render_leaderboard_markdown(entries), encoding="utf-8")
+            return 0
+
+        if args.command == "datasets":
+            meta = list_datasets_metadata()
+            if args.name:
+                ds_name, tasks = get_dataset_tasks(args.name)
+                render_datasets_terminal(meta, tasks=tasks, selected_name=ds_name)
+            else:
+                render_datasets_terminal(meta)
+            return 0
+
+        if args.command == "sheet":
+            records = _load_inputs(args.targets, None)
+            items = [(str(r["id"]), str(r["text"])) for r in records]
+            md_sheet, mapping = generate_blind_human_sheet(
+                items,
+                genre=args.genre,
+                audience=args.audience,
+                task_prompt=args.prompt,
+                seed=args.seed,
+            )
+            Path(args.output).write_text(md_sheet, encoding="utf-8")
+            Path(args.key_file).write_text(
+                json.dumps(mapping, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            Console().print(
+                f"[green]✓ ブラインド採点シートを生成しました:[/green] {args.output} ({len(items)}件)\n"
+                f"[dim]✓ 匿名IDの対応表（評価者には見せないでください）:[/dim] {args.key_file}"
+            )
+            return 0
+
+        if args.command == "web":
+            from aislop_eval.web.app import launch_web_app
+
+            Console().print(
+                f"[bold green]🌐 aislop-eval Web UI を起動します:[/bold green] http://{args.host}:{args.port}"
+            )
+            launch_web_app(
+                host=args.host,
+                port=args.port,
+                open_browser=args.open,
+                leaderboard_path=args.leaderboard_file,
+            )
+            return 0
+
+    except Exception as exc:
+        Console(stderr=True).print(f"[bold red]エラー:[/bold red] {exc}")
+        return 2
+
+    return 0
