@@ -84,6 +84,9 @@ uv run aislop-eval --help
 
 ブラウザ上で **①テキスト診断、②A/B比較、③モデルAPI生成＆ベンチマーク、④重みシミュレーター付きリーダーボード、⑤評価データセット閲覧** が使えます。
 
+- **最新主要モデルのGUI選択**: Google (`Gemini 4 Carbon / Neon / Argon / Hydrogen`, `Gemini 3.8 / 3.6 Flash`, `Gemini 3.5 Flash-Lite`)、OpenAI (`GPT-6.2 Astra / Sol`, `GPT-6.1 Terra`, `GPT-6 Luna`)、Anthropic (`Claude Fable 5.2`, `Claude Opus / Sonnet / Haiku 5.5`) をチェックボックス／ドロップダウンから直接選択でき、Ollama や任意モデルIDの併用も可能です。
+- **推論パラメータの既定値維持＆カスタマイズ**: 推論パラメータ（`Reasoning / Thinking Effort`, `Temperature`, `Top-P`, `Top-K`, `Max Tokens`, `Seed`, `Penalty`, `System Prompt`, 追加JSON）は基本すべて **各モデルの既定値**（未送信）で動作し、必要な項目だけGUI・CLIから自由にカスタマイズできます。
+
 ```sh
 uv run aislop-eval web --port 8080 --open
 ```
@@ -93,8 +96,11 @@ uv run aislop-eval web --port 8080 --open
 実行結果はデフォルトで `results/leaderboard.json` および `results/LEADERBOARD.md` に自動蓄積されます（`--no-leaderboard` で無効化可能）。
 
 ```sh
-# 高速6問セットで複数モデルを比較し、リーダーボードに記録＆生出力をJSONL保存
-uv run aislop-eval run -m gemini:gemini-2.5-flash -m openai:gpt-4o-mini --dataset ja-quick-6 -n 2 --save-outputs results/runs.jsonl
+# 高速6問セットで複数モデルをモデル既定値のまま比較し、リーダーボードに記録＆生出力をJSONL保存
+uv run aislop-eval run -m gemini:gemini-3.8-flash -m openai:gpt-6.2-sol -m anthropic:claude-sonnet-5-5 --dataset ja-quick-6 -n 2 --save-outputs results/runs.jsonl
+
+# 推論パラメータをカスタマイズして実行する例
+uv run aislop-eval run -m gemini:gemini-4-neon --reasoning-effort medium --max-tokens 2048 --dataset ja-quick-6
 
 # 日本語標準24問セットでローカルOllamaモデルを評価
 uv run aislop-eval run -m ollama:qwen2.5:7b --dataset ja-core-24

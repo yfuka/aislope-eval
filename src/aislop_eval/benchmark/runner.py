@@ -82,6 +82,7 @@ def run_generation_benchmark(
                     "pair_group": task.pair_group,
                     "trial": trial_idx,
                     "temperature": gen_res.temperature,
+                    "inference_params": gen_res.inference_params,
                     "latency_ms": gen_res.latency_ms,
                     "timestamp_utc": gen_res.timestamp_utc,
                     "usage": gen_res.usage,
@@ -117,6 +118,7 @@ def run_generation_benchmark(
                         "prompt": task.prompt,
                         "text": gen_res.text,
                         "temperature": gen_res.temperature,
+                        "inference_params": gen_res.inference_params,
                         "latency_ms": gen_res.latency_ms,
                         "timestamp_utc": gen_res.timestamp_utc,
                     }

@@ -271,3 +271,263 @@ def test_dotenv_loading_and_base_url_env(tmp_path: Path, monkeypatch) -> None:
     o_cfg = ModelEndpointConfig.from_target_spec("ollama:qwen2.5:7b")
     _, _, _, b_url, _ = o_cfg.resolve()
     assert b_url == "http://127.0.0.1:11435"
+
+
+def test_latest_model_catalog_and_google_alias() -> None:
+    from aislop_eval.llm.providers import (
+        DEFAULT_MODELS,
+        MODEL_CATALOG,
+        get_provider_model_options,
+        list_model_presets,
+    )
+
+    gemini_ids = {p.model_id for p in MODEL_CATALOG["gemini"]}
+    openai_ids = {p.model_id for p in MODEL_CATALOG["openai"]}
+    anthropic_ids = {p.model_id for p in MODEL_CATALOG["anthropic"]}
+
+    assert {"gemini-4-carbon", "gemini-4-neon", "gemini-4-argon", "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"} <= gemini_ids
+    assert {"gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"} <= openai_ids
+    assert {"claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"} <= anthropic_ids
+
+    assert DEFAULT_MODELS["gemini"] in gemini_ids
+    assert DEFAULT_MODELS["openai"] in openai_ids
+    assert DEFAULT_MODELS["anthropic"] in anthropic_ids
+
+    assert len(list_model_presets("openai")) == len(MODEL_CATALOG["openai"])
+    assert "gpt-6.2-sol" in get_provider_model_options("openai")
+
+    # Friendly 'google:' prefix alias resolves to 'gemini'
+    alias_cfg = ModelEndpointConfig.from_target_spec("google:gemini-4-neon", api_key="k")
+    prov, model, _, _, _ = alias_cfg.resolve()
+    assert prov == "gemini"
+    assert model == "gemini-4-neon"
+
+
+def test_inference_params_default_omission_and_customization() -> None:
+    from aislop_eval.llm.providers import (
+        ANTHROPIC_REQUIRED_DEFAULT_MAX_TOKENS,
+        build_api_request,
+    )
+
+    # 1. Default config sends NO overridden inference params (uses each model's native defaults)
+    gem_default = build_api_request(
+        "こんにちは",
+        ModelEndpointConfig(provider="gemini", model="gemini-4-neon", api_key="k"),
+    )
+    assert "generationConfig" not in gem_default.payload
+
+    oai_default = build_api_request(
+        "Hello",
+        ModelEndpointConfig(provider="openai", model="gpt-6.2-sol", api_key="k"),
+    )
+    assert set(oai_default.payload.keys()) == {"model", "messages"}
+    assert "temperature" not in oai_default.payload
+    assert "max_tokens" not in oai_default.payload
+    assert "max_completion_tokens" not in oai_default.payload
+
+    ant_default = build_api_request(
+        "Hello",
+        ModelEndpointConfig(provider="anthropic", model="claude-sonnet-5-5", api_key="k"),
+    )
+    assert ant_default.payload["max_tokens"] == ANTHROPIC_REQUIRED_DEFAULT_MAX_TOKENS
+    assert "temperature" not in ant_default.payload
+    assert "top_p" not in ant_default.payload
+    assert "output_config" not in ant_default.payload
+
+    oll_default = build_api_request(
+        "こんにちは",
+        ModelEndpointConfig(provider="ollama", model="qwen2.5:7b"),
+    )
+    assert "options" not in oll_default.payload
+
+    # JudgeConfig also defaults to None (safe for GPT-6 / Claude 5.5)
+    j_ep = JudgeConfig(provider="openai", model="gpt-6.2-sol", api_key="k").to_endpoint_config("sys")
+    assert j_ep.temperature is None
+    assert j_ep.max_tokens is None
+    j_req = build_api_request("eval this", j_ep, json_mode=True)
+    assert "temperature" not in j_req.payload
+    assert j_req.payload["response_format"] == {"type": "json_object"}
+
+    # 2. Customized inference parameters map cleanly to provider-specific schemas
+    gem_custom = build_api_request(
+        "こんにちは",
+        ModelEndpointConfig(
+            provider="gemini",
+            model="gemini-4-carbon",
+            api_key="k",
+            temperature=0.4,
+            top_p=0.9,
+            top_k=40,
+            max_tokens=2048,
+            reasoning_effort="high",
+            seed=42,
+            frequency_penalty=0.2,
+            presence_penalty=0.1,
+            extra_params={"generationConfig": {"candidateCount": 1}},
+        ),
+    )
+    gcfg = gem_custom.payload["generationConfig"]
+    assert gcfg["temperature"] == 0.4
+    assert gcfg["topP"] == 0.9
+    assert gcfg["topK"] == 40
+    assert gcfg["maxOutputTokens"] == 2048
+    assert gcfg["seed"] == 42
+    assert gcfg["frequencyPenalty"] == 0.2
+    assert gcfg["presencePenalty"] == 0.1
+    assert gcfg["thinkingConfig"] == {"thinkingLevel": "high"}
+    assert gcfg["candidateCount"] == 1
+
+    oai_custom = build_api_request(
+        "Hello",
+        ModelEndpointConfig(
+            provider="openai",
+            model="gpt-6.2-astra",
+            api_key="k",
+            max_tokens=4096,
+            reasoning_effort="xhigh",
+            seed=7,
+            extra_params={"verbosity": "low"},
+        ),
+    )
+    assert oai_custom.payload["max_completion_tokens"] == 4096
+    assert oai_custom.payload["reasoning_effort"] == "xhigh"
+    assert oai_custom.payload["seed"] == 7
+    assert oai_custom.payload["verbosity"] == "low"
+    assert "temperature" not in oai_custom.payload
+
+    ant_custom = build_api_request(
+        "Hello",
+        ModelEndpointConfig(
+            provider="anthropic",
+            model="claude-opus-5-5",
+            api_key="k",
+            max_tokens=16384,
+            reasoning_effort="xhigh",
+            top_k=20,
+            extra_params={"thinking": {"type": "adaptive"}},
+        ),
+    )
+    assert ant_custom.payload["max_tokens"] == 16384
+    assert ant_custom.payload["output_config"] == {"effort": "max"}
+    assert ant_custom.payload["top_k"] == 20
+    assert ant_custom.payload["thinking"] == {"type": "adaptive"}
+
+
+def test_gemini_thought_parts_are_excluded_from_generated_text(monkeypatch) -> None:
+    import httpx
+    from aislop_eval.llm.providers import generate_text_from_api
+
+    class FakeResponse:
+        status_code = 200
+        is_error = False
+
+        def json(self):
+            return {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {"text": "内部の思考メモです", "thought": True},
+                                {"text": "実際の回答本文です。"},
+                            ]
+                        }
+                    }
+                ],
+                "usageMetadata": {"totalTokenCount": 50},
+            }
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def post(self, *args, **kwargs):
+            return FakeResponse()
+
+    monkeypatch.setattr(httpx, "Client", FakeClient)
+    res = generate_text_from_api(
+        "テスト",
+        ModelEndpointConfig(provider="gemini", model="gemini-4-neon", api_key="dummy"),
+    )
+    assert res.text == "実際の回答本文です。"
+    assert res.temperature is None
+    assert res.inference_params == {}
+
+
+def test_gui_model_selector_and_inference_param_helpers() -> None:
+    import pytest
+    from aislop_eval.web.app import (
+        _CUSTOM_MODEL_KEY,
+        _build_inference_params_dict,
+        _build_judge_config,
+        _collect_target_specs,
+        _format_inference_params_summary,
+        _get_judge_model_dropdown_options,
+    )
+
+    # Default GUI inference params -> all None / empty
+    default_p = _build_inference_params_dict()
+    assert default_p["temperature"] is None
+    assert default_p["top_p"] is None
+    assert default_p["max_tokens"] is None
+    assert default_p["reasoning_effort"] is None
+    assert default_p["extra_params"] == {}
+    assert _format_inference_params_summary(default_p) == "すべてモデル既定値"
+
+    # Customized GUI inference params
+    custom_p = _build_inference_params_dict(
+        temperature="0.6",
+        max_tokens="2048",
+        reasoning_effort="medium",
+        extra_params_json='{"verbosity": "low"}',
+    )
+    assert custom_p["temperature"] == 0.6
+    assert custom_p["max_tokens"] == 2048
+    assert custom_p["reasoning_effort"] == "medium"
+    assert custom_p["extra_params"] == {"verbosity": "low"}
+    summary = _format_inference_params_summary(custom_p)
+    assert "effort=medium" in summary
+    assert "temp=0.6" in summary
+
+    with pytest.raises(ValueError):
+        _build_inference_params_dict(extra_params_json='["not", "an", "object"]')
+
+    # Target merging & deduplication
+    specs = _collect_target_specs(
+        ["gemini:gemini-4-neon", "openai:gpt-6.2-sol"],
+        "openai:gpt-6.2-sol, anthropic:claude-sonnet-5-5, ollama:qwen2.5:7b",
+    )
+    assert specs == [
+        "gemini:gemini-4-neon",
+        "openai:gpt-6.2-sol",
+        "anthropic:claude-sonnet-5-5",
+        "ollama:qwen2.5:7b",
+    ]
+
+    # Judge dropdown options per provider
+    for prov, expected_model in (
+        ("gemini", "gemini-4-carbon"),
+        ("openai", "gpt-6.2-astra"),
+        ("anthropic", "claude-opus-5-5"),
+    ):
+        opts = _get_judge_model_dropdown_options(prov)
+        assert expected_model in opts
+        assert _CUSTOM_MODEL_KEY in opts
+
+    # JudgeConfig builder with preset vs custom model
+    assert _build_judge_config("none") is None
+    jc1 = _build_judge_config("anthropic", "claude-sonnet-5-5", "", custom_p)
+    assert jc1 is not None
+    assert jc1.provider == "anthropic"
+    assert jc1.model == "claude-sonnet-5-5"
+    assert jc1.reasoning_effort == "medium"
+
+    jc2 = _build_judge_config("openai", _CUSTOM_MODEL_KEY, "gpt-6.2-astra", default_p)
+    assert jc2 is not None
+    assert jc2.model == "gpt-6.2-astra"
+    assert jc2.temperature is None

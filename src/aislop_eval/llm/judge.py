@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from aislop_eval.core.models import DocumentReport, SpanFinding, score_to_grade
@@ -21,7 +21,16 @@ class JudgeConfig:
     model: str | None = None
     api_key: str | None = None
     base_url: str | None = None
-    timeout_seconds: float = 60.0
+    temperature: float | None = None
+    top_p: float | None = None
+    top_k: int | None = None
+    max_tokens: int | None = None
+    reasoning_effort: str | None = None
+    seed: int | None = None
+    frequency_penalty: float | None = None
+    presence_penalty: float | None = None
+    extra_params: dict[str, Any] = field(default_factory=dict)
+    timeout_seconds: float = 120.0
 
     def to_endpoint_config(self, system_prompt: str) -> ModelEndpointConfig:
         return ModelEndpointConfig(
@@ -29,8 +38,15 @@ class JudgeConfig:
             model=self.model,
             api_key=self.api_key,
             base_url=self.base_url,
-            temperature=0.0,
-            max_tokens=2048,
+            temperature=self.temperature,
+            top_p=self.top_p,
+            top_k=self.top_k,
+            max_tokens=self.max_tokens,
+            reasoning_effort=self.reasoning_effort,
+            seed=self.seed,
+            frequency_penalty=self.frequency_penalty,
+            presence_penalty=self.presence_penalty,
+            extra_params=dict(self.extra_params),
             system_prompt=system_prompt,
             timeout_seconds=self.timeout_seconds,
         )

@@ -182,7 +182,7 @@ class LeaderboardEntry:
     recorded_at: str
     dataset: str
     trials: int
-    temperature: float
+    temperature: float | None
     judge_used: str
     model_label: str
     provider: str
@@ -194,6 +194,7 @@ class LeaderboardEntry:
     mean_chars: float
     mean_latency_ms: int
     notes: str = ""
+    inference_params: dict[str, Any] = field(default_factory=dict)
 
     @property
     def reference_mean(self) -> float:
@@ -225,5 +226,6 @@ class LeaderboardEntry:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> LeaderboardEntry:
-        clean = {k: v for k, v in data.items() if k != "reference_mean"}
+        valid_fields = set(cls.__dataclass_fields__.keys())
+        clean = {k: v for k, v in data.items() if k in valid_fields}
         return cls(**clean)

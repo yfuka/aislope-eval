@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 from typing import Any
 
@@ -27,7 +28,16 @@ from aislop_eval.llm.judge import (
     apply_llm_judge_to_document,
     judge_pairwise_position_swapped,
 )
-from aislop_eval.llm.providers import ModelEndpointConfig
+from aislop_eval.llm.providers import (
+    CLOUD_PROVIDERS,
+    DEFAULT_MODELS,
+    MODEL_CATALOG,
+    PROVIDER_LABELS,
+    ModelEndpointConfig,
+    ProviderName,
+    get_provider_model_options,
+    is_provider_configured,
+)
 from aislop_eval.reporting.human_sheet import generate_blind_human_sheet
 from aislop_eval.reporting.markdown import (
     render_leaderboard_markdown,
@@ -68,11 +78,188 @@ _GENRE_OPTIONS = {
 
 _JUDGE_OPTIONS = {
     "none": "使わない（ローカル高速解析のみ）",
-    "gemini": "Gemini API (GEMINI_API_KEY)",
+    "gemini": "Google / Gemini API (GEMINI_API_KEY)",
     "openai": "OpenAI / 互換API (OPENAI_API_KEY)",
-    "anthropic": "Anthropic API (ANTHROPIC_API_KEY)",
+    "anthropic": "Anthropic / Claude API (ANTHROPIC_API_KEY)",
     "ollama": "Ollama ローカル (APIキー不要)",
 }
+
+_CUSTOM_MODEL_KEY = "__custom__"
+
+_REASONING_EFFORT_OPTIONS: dict[str, str] = {
+    "": "モデル既定（送信しない）",
+    "none": "none（思考オフ / 対応モデルのみ）",
+    "minimal": "minimal（最小）",
+    "low": "low（低）",
+    "medium": "medium（中）",
+    "high": "high（高）",
+    "xhigh": "xhigh（超高 / Gemini 4・GPT-6）",
+    "max": "max（最大 / GPT-6・Claude 5）",
+}
+
+_PROVIDER_ACCENT: dict[str, tuple[str, str]] = {
+    "gemini": ("border-blue-500", "blue"),
+    "openai": ("border-emerald-500", "emerald"),
+    "anthropic": ("border-amber-600", "amber"),
+}
+
+_QUICK_PRESET_BALANCED: tuple[str, ...] = (
+    f"gemini:{DEFAULT_MODELS['gemini']}",
+    f"openai:{DEFAULT_MODELS['openai']}",
+    f"anthropic:{DEFAULT_MODELS['anthropic']}",
+)
+
+_QUICK_PRESET_FLAGSHIP: tuple[str, ...] = (
+    "gemini:gemini-4-carbon",
+    "openai:gpt-6.2-astra",
+    "anthropic:claude-opus-5-5",
+)
+
+
+def _parse_optional_float(val: Any) -> float | None:
+    if val is None:
+        return None
+    if isinstance(val, str):
+        stripped = val.strip()
+        if not stripped:
+            return None
+        return float(stripped)
+    return float(val)
+
+
+def _parse_optional_int(val: Any) -> int | None:
+    if val is None:
+        return None
+    if isinstance(val, str):
+        stripped = val.strip()
+        if not stripped:
+            return None
+        return int(float(stripped))
+    return int(float(val))
+
+
+def _parse_extra_params_json(raw: str | None) -> dict[str, Any]:
+    if not raw or not raw.strip():
+        return {}
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict):
+        raise ValueError(
+            '追加JSONパラメータは JSON オブジェクト形式（例: {"verbosity": "low"}）で入力してください。'
+        )
+    return parsed
+
+
+def _build_inference_params_dict(
+    *,
+    temperature: Any = None,
+    top_p: Any = None,
+    top_k: Any = None,
+    max_tokens: Any = None,
+    reasoning_effort: Any = None,
+    seed: Any = None,
+    frequency_penalty: Any = None,
+    presence_penalty: Any = None,
+    extra_params_json: str | None = None,
+    system_prompt: str = "",
+    timeout_seconds: Any = 120.0,
+) -> dict[str, Any]:
+    effort_str = str(reasoning_effort or "").strip().lower()
+    effort = effort_str if effort_str and effort_str != "default" else None
+    timeout = _parse_optional_float(timeout_seconds)
+    return {
+        "temperature": _parse_optional_float(temperature),
+        "top_p": _parse_optional_float(top_p),
+        "top_k": _parse_optional_int(top_k),
+        "max_tokens": _parse_optional_int(max_tokens),
+        "reasoning_effort": effort,
+        "seed": _parse_optional_int(seed),
+        "frequency_penalty": _parse_optional_float(frequency_penalty),
+        "presence_penalty": _parse_optional_float(presence_penalty),
+        "extra_params": _parse_extra_params_json(extra_params_json),
+        "system_prompt": (system_prompt or "").strip(),
+        "timeout_seconds": timeout if timeout is not None and timeout > 0 else 120.0,
+    }
+
+
+def _format_inference_params_summary(params: dict[str, Any]) -> str:
+    active: list[str] = []
+    for key, label in (
+        ("reasoning_effort", "effort"),
+        ("temperature", "temp"),
+        ("top_p", "top_p"),
+        ("top_k", "top_k"),
+        ("max_tokens", "max_tokens"),
+        ("seed", "seed"),
+        ("frequency_penalty", "freq_pen"),
+        ("presence_penalty", "pres_pen"),
+    ):
+        val = params.get(key)
+        if val is not None and val != "":
+            active.append(f"{label}={val}")
+    if params.get("extra_params"):
+        active.append(f"extra({len(params['extra_params'])})")
+    if params.get("system_prompt"):
+        active.append("system_prompt")
+    if not active:
+        return "すべてモデル既定値"
+    return ", ".join(active)
+
+
+def _collect_target_specs(selected_presets: list[str], custom_spec_text: str) -> list[str]:
+    specs: list[str] = []
+    for sp in selected_presets:
+        cleaned = sp.strip()
+        if cleaned and cleaned not in specs:
+            specs.append(cleaned)
+    for token in custom_spec_text.replace("\n", ",").split(","):
+        cleaned = token.strip()
+        if cleaned and cleaned not in specs:
+            specs.append(cleaned)
+    return specs
+
+
+def _get_judge_model_dropdown_options(provider: str) -> dict[str, str]:
+    if provider not in MODEL_CATALOG:
+        return {}
+    opts = get_provider_model_options(provider)  # type: ignore[arg-type]
+    opts[_CUSTOM_MODEL_KEY] = "カスタムモデル名を手入力..."
+    return opts
+
+
+def _build_judge_config(
+    provider: str,
+    model_choice: str | None = None,
+    custom_model: str = "",
+    params: dict[str, Any] | None = None,
+) -> JudgeConfig | None:
+    if not provider or provider == "none":
+        return None
+    if model_choice == _CUSTOM_MODEL_KEY:
+        resolved_model = custom_model.strip() or None
+    else:
+        resolved_model = (model_choice or "").strip() or custom_model.strip() or None
+    p = params or {}
+    return JudgeConfig(
+        provider=provider,  # type: ignore[arg-type]
+        model=resolved_model,
+        temperature=p.get("temperature"),
+        top_p=p.get("top_p"),
+        top_k=p.get("top_k"),
+        max_tokens=p.get("max_tokens"),
+        reasoning_effort=p.get("reasoning_effort"),
+        seed=p.get("seed"),
+        frequency_penalty=p.get("frequency_penalty"),
+        presence_penalty=p.get("presence_penalty"),
+        extra_params=dict(p.get("extra_params") or {}),
+        timeout_seconds=float(p.get("timeout_seconds") or 120.0),
+    )
+
+
+def _default_selected_cloud_specs() -> list[str]:
+    for prov in CLOUD_PROVIDERS:
+        if is_provider_configured(prov):
+            return [f"{prov}:{DEFAULT_MODELS[prov]}"]
+    return [f"gemini:{DEFAULT_MODELS['gemini']}"]
 
 
 def _evaluate_multi_text(
@@ -81,14 +268,19 @@ def _evaluate_multi_text(
     audience: str,
     judge_prov: str,
     judge_model: str,
+    judge_config: JudgeConfig | None = None,
 ) -> CorpusReport:
     chunks = [c.strip() for c in raw_input.split("\n---\n") if c.strip()]
     if not chunks:
         chunks = [raw_input.strip()]
     j_cfg = (
-        JudgeConfig(provider=judge_prov, model=judge_model.strip() or None)  # type: ignore[arg-type]
-        if judge_prov != "none"
-        else None
+        judge_config
+        if judge_config is not None
+        else (
+            JudgeConfig(provider=judge_prov, model=judge_model.strip() or None)  # type: ignore[arg-type]
+            if judge_prov != "none"
+            else None
+        )
     )
     docs: list[DocumentReport] = []
     for i, ch in enumerate(chunks, start=1):
@@ -107,6 +299,278 @@ def _evaluate_multi_text(
     if len(docs) >= 2:
         homog, c_metrics = evaluate_homogenization(docs, chunks)
     return CorpusReport(documents=docs, homogenization=homog, corpus_metrics=c_metrics)
+
+
+def _create_inference_params_panel(
+    title: str,
+    *,
+    include_system_prompt: bool = True,
+    include_penalties: bool = True,
+    compact: bool = False,
+) -> dict[str, Any]:
+    """Create a collapsible inference parameter customization panel (all model defaults by default)."""
+    exp = ui.expansion(f"⚙️ {title}（現在: すべてモデル既定値）", value=False).classes(
+        "w-full bg-slate-50 border border-slate-200 rounded-lg"
+    )
+    fields: dict[str, Any] = {}
+
+    def _safe_read_preview() -> dict[str, Any]:
+        extra_preview: dict[str, Any] = {}
+        raw_extra = (fields["extra_params"].value or "").strip() if "extra_params" in fields else ""
+        if raw_extra:
+            try:
+                parsed = json.loads(raw_extra)
+                if isinstance(parsed, dict):
+                    extra_preview = parsed
+            except Exception:
+                extra_preview = {"_invalid": True}
+        try:
+            return {
+                "temperature": _parse_optional_float(fields["temperature"].value),
+                "top_p": _parse_optional_float(fields["top_p"].value),
+                "top_k": _parse_optional_int(fields["top_k"].value),
+                "max_tokens": _parse_optional_int(fields["max_tokens"].value),
+                "reasoning_effort": (fields["reasoning_effort"].value or "").strip() or None,
+                "seed": _parse_optional_int(fields["seed"].value),
+                "frequency_penalty": (
+                    _parse_optional_float(fields["frequency_penalty"].value)
+                    if "frequency_penalty" in fields
+                    else None
+                ),
+                "presence_penalty": (
+                    _parse_optional_float(fields["presence_penalty"].value)
+                    if "presence_penalty" in fields
+                    else None
+                ),
+                "extra_params": extra_preview,
+                "system_prompt": (
+                    (fields["system_prompt"].value or "").strip()
+                    if "system_prompt" in fields
+                    else ""
+                ),
+            }
+        except Exception:
+            return {}
+
+    def _update_header() -> None:
+        summary = _format_inference_params_summary(_safe_read_preview())
+        exp.text = f"⚙️ {title}（現在: {summary}）"
+
+    with exp:
+        ui.label(
+            "空欄または「モデル既定」の項目はAPIリクエストへ送信せず、各モデルのデフォルト値で推論します。"
+            "（GPT-6系 / Claude 5.5系 / Gemini 4系などの最新推論モデルでは既定値のまま実行するのが推奨です）"
+        ).classes("text-xs text-slate-600 mb-2")
+
+        cols = 3 if not compact else 3
+        with ui.grid(columns=cols).classes("w-full gap-3"):
+            fields["reasoning_effort"] = ui.select(
+                _REASONING_EFFORT_OPTIONS,
+                value="",
+                label="推論の深さ (Reasoning / Thinking Effort)",
+                on_change=lambda _: _update_header(),
+            ).props("outlined dense")
+            fields["temperature"] = ui.number(
+                label="Temperature",
+                value=None,
+                min=0.0,
+                max=2.0,
+                step=0.1,
+                placeholder="モデル既定",
+                on_change=lambda _: _update_header(),
+            ).props("clearable outlined dense")
+            fields["top_p"] = ui.number(
+                label="Top-P",
+                value=None,
+                min=0.0,
+                max=1.0,
+                step=0.05,
+                placeholder="モデル既定",
+                on_change=lambda _: _update_header(),
+            ).props("clearable outlined dense")
+            fields["top_k"] = ui.number(
+                label="Top-K (Gemini / Claude / Ollama)",
+                value=None,
+                min=1,
+                max=500,
+                step=1,
+                precision=0,
+                placeholder="モデル既定",
+                on_change=lambda _: _update_header(),
+            ).props("clearable outlined dense")
+            fields["max_tokens"] = ui.number(
+                label="Max Tokens (最大出力トークン)",
+                value=None,
+                min=1,
+                max=128000,
+                step=256,
+                precision=0,
+                placeholder="モデル既定 (Anthropicは8192)",
+                on_change=lambda _: _update_header(),
+            ).props("clearable outlined dense")
+            fields["seed"] = ui.number(
+                label="Seed (乱数シード)",
+                value=None,
+                step=1,
+                precision=0,
+                placeholder="モデル既定",
+                on_change=lambda _: _update_header(),
+            ).props("clearable outlined dense")
+            if include_penalties:
+                fields["frequency_penalty"] = ui.number(
+                    label="Frequency Penalty (OpenAI / Gemini)",
+                    value=None,
+                    min=-2.0,
+                    max=2.0,
+                    step=0.1,
+                    placeholder="モデル既定",
+                    on_change=lambda _: _update_header(),
+                ).props("clearable outlined dense")
+                fields["presence_penalty"] = ui.number(
+                    label="Presence Penalty (OpenAI / Gemini)",
+                    value=None,
+                    min=-2.0,
+                    max=2.0,
+                    step=0.1,
+                    placeholder="モデル既定",
+                    on_change=lambda _: _update_header(),
+                ).props("clearable outlined dense")
+            fields["timeout_seconds"] = ui.number(
+                label="Timeout (秒)",
+                value=120,
+                min=10,
+                max=600,
+                step=10,
+                precision=0,
+            ).props("outlined dense")
+
+        if include_system_prompt:
+            fields["system_prompt"] = ui.textarea(
+                label="システムプロンプト（任意・空欄で既定）",
+                placeholder="例: 簡潔で自然な日本語で回答してください。",
+                on_change=lambda _: _update_header(),
+            ).classes("w-full mt-2").props("rows=2 outlined dense")
+
+        fields["extra_params"] = ui.input(
+            label="追加JSONパラメータ（任意・上級者向け）",
+            placeholder='例: {"verbosity": "low"} または {"thinking": {"type": "between_tools"}}',
+            on_change=lambda _: _update_header(),
+        ).classes("w-full mt-2").props("clearable outlined dense")
+
+        def reset_defaults() -> None:
+            fields["reasoning_effort"].value = ""
+            fields["temperature"].value = None
+            fields["top_p"].value = None
+            fields["top_k"].value = None
+            fields["max_tokens"].value = None
+            fields["seed"].value = None
+            if "frequency_penalty" in fields:
+                fields["frequency_penalty"].value = None
+            if "presence_penalty" in fields:
+                fields["presence_penalty"].value = None
+            fields["timeout_seconds"].value = 120
+            if "system_prompt" in fields:
+                fields["system_prompt"].value = ""
+            fields["extra_params"].value = ""
+            _update_header()
+
+        with ui.row().classes("w-full justify-end mt-2"):
+            ui.button(
+                "すべてモデル既定値にリセット",
+                on_click=reset_defaults,
+            ).props("flat size=sm color=primary")
+
+    def read_params() -> dict[str, Any]:
+        return _build_inference_params_dict(
+            temperature=fields["temperature"].value,
+            top_p=fields["top_p"].value,
+            top_k=fields["top_k"].value,
+            max_tokens=fields["max_tokens"].value,
+            reasoning_effort=fields["reasoning_effort"].value,
+            seed=fields["seed"].value,
+            frequency_penalty=fields["frequency_penalty"].value if "frequency_penalty" in fields else None,
+            presence_penalty=fields["presence_penalty"].value if "presence_penalty" in fields else None,
+            extra_params_json=fields["extra_params"].value,
+            system_prompt=fields["system_prompt"].value if "system_prompt" in fields else "",
+            timeout_seconds=fields["timeout_seconds"].value,
+        )
+
+    return {
+        "expansion": exp,
+        "read": read_params,
+        "reset": reset_defaults,
+        "fields": fields,
+    }
+
+
+def _create_judge_selector(label: str = "オプションLLM採点") -> dict[str, Any]:
+    """Create a reusable Judge provider + latest model selector + optional inference params."""
+    with ui.column().classes("w-full gap-2"):
+        with ui.row().classes("w-full gap-3 items-end flex-wrap"):
+            prov_sel = ui.select(
+                _JUDGE_OPTIONS,
+                value="none",
+                label=label,
+            ).classes("w-64")
+            model_sel = ui.select(
+                {},
+                value=None,
+                label="採点モデル（最新主要モデル）",
+            ).classes("w-96")
+            custom_inp = ui.input(
+                label="カスタム採点モデルID",
+                placeholder="例: gemini-4-neon / gpt-6.2-sol / claude-sonnet-5-5",
+            ).classes("w-64")
+
+        params_box = ui.column().classes("w-full")
+        with params_box:
+            judge_params_panel = _create_inference_params_panel(
+                "採点LLMの推論パラメータ",
+                include_system_prompt=False,
+                include_penalties=False,
+                compact=True,
+            )
+
+    def _sync_visibility() -> None:
+        prov = prov_sel.value
+        is_active = prov != "none"
+        model_sel.set_visibility(is_active)
+        params_box.set_visibility(is_active)
+        custom_inp.set_visibility(is_active and model_sel.value == _CUSTOM_MODEL_KEY)
+
+    def _on_provider_change(_: Any = None) -> None:
+        prov = prov_sel.value
+        if prov in MODEL_CATALOG:
+            opts = _get_judge_model_dropdown_options(prov)
+            default_mid = DEFAULT_MODELS[prov]  # type: ignore[index]
+            model_sel.set_options(opts, value=default_mid)
+        else:
+            model_sel.set_options({}, value=None)
+        custom_inp.value = ""
+        _sync_visibility()
+
+    prov_sel.on_value_change(_on_provider_change)
+    model_sel.on_value_change(lambda _: _sync_visibility())
+    _sync_visibility()
+
+    def get_config() -> JudgeConfig | None:
+        if prov_sel.value == "none":
+            return None
+        params = judge_params_panel["read"]()
+        return _build_judge_config(
+            prov_sel.value,
+            model_sel.value,
+            custom_inp.value or "",
+            params,
+        )
+
+    return {
+        "provider_select": prov_sel,
+        "model_select": model_sel,
+        "custom_input": custom_inp,
+        "params_panel": judge_params_panel,
+        "get_config": get_config,
+    }
 
 
 def _render_corpus_cards(container: ui.element, corpus: CorpusReport) -> None:
@@ -219,8 +683,8 @@ def create_web_app(leaderboard_path: str | Path = DEFAULT_LEADERBOARD_PATH) -> N
                 with ui.row().classes("w-full gap-4 items-end my-2"):
                     c_genre = ui.select(_GENRE_OPTIONS, value="essay", label="想定ジャンル").classes("w-56")
                     c_aud = ui.input(label="想定する相手・場面（任意）", placeholder="例: 親しい同僚へのチャット").classes("w-64")
-                    c_judge = ui.select(_JUDGE_OPTIONS, value="none", label="オプションLLM採点").classes("w-64")
-                    c_jmodel = ui.input(label="採点モデル名（空欄で既定）", placeholder="例: gemini-2.5-flash").classes("w-48")
+
+                c_judge_ctrl = _create_judge_selector("オプションLLM採点")
 
                 last_check_corpus: dict[str, CorpusReport | None] = {"val": None}
                 check_results_box = ui.column().classes("w-full gap-4 mt-3")
@@ -230,13 +694,15 @@ def create_web_app(leaderboard_path: str | Path = DEFAULT_LEADERBOARD_PATH) -> N
                         ui.notify("テキストを入力してください", type="warning")
                         return
                     try:
+                        j_cfg = c_judge_ctrl["get_config"]()
                         corpus = await asyncio.to_thread(
                             _evaluate_multi_text,
                             check_input.value,
                             c_genre.value,
                             c_aud.value,
-                            c_judge.value,
-                            c_jmodel.value,
+                            c_judge_ctrl["provider_select"].value,
+                            "",
+                            j_cfg,
                         )
                         last_check_corpus["val"] = corpus
                         _render_corpus_cards(check_results_box, corpus)
@@ -269,18 +735,20 @@ def create_web_app(leaderboard_path: str | Path = DEFAULT_LEADERBOARD_PATH) -> N
                 with ui.row().classes("w-full gap-4 items-end my-2"):
                     cmp_genre = ui.select(_GENRE_OPTIONS, value="essay", label="想定ジャンル").classes("w-56")
                     cmp_aud = ui.input(label="想定読者・場面", placeholder="例: 取引先担当者").classes("w-64")
-                    cmp_judge = ui.select(_JUDGE_OPTIONS, value="none", label="順序入替LLMペア判定").classes("w-64")
+
+                cmp_judge_ctrl = _create_judge_selector("順序入替LLMペア判定")
 
                 cmp_box = ui.column().classes("w-full gap-3 mt-3")
 
                 async def on_run_compare() -> None:
                     try:
+                        jcfg = cmp_judge_ctrl["get_config"]()
+
                         def _do_cmp() -> tuple[DocumentReport, DocumentReport, dict[str, Any] | None]:
                             ra = evaluate_document(cmp_a.value, doc_id="Text_A", genre=cmp_genre.value, audience=cmp_aud.value)
                             rb = evaluate_document(cmp_b.value, doc_id="Text_B", genre=cmp_genre.value, audience=cmp_aud.value)
                             pw = None
-                            if cmp_judge.value != "none":
-                                jcfg = JudgeConfig(provider=cmp_judge.value)  # type: ignore[arg-type]
+                            if jcfg is not None:
                                 ra = apply_llm_judge_to_document(cmp_a.value, ra, jcfg)
                                 rb = apply_llm_judge_to_document(cmp_b.value, rb, jcfg)
                                 pw = judge_pairwise_position_swapped(
@@ -349,46 +817,169 @@ def create_web_app(leaderboard_path: str | Path = DEFAULT_LEADERBOARD_PATH) -> N
             # ==============================================================
             with ui.tab_panel(tab_run):
                 ui.label(
-                    "モデルAPIを呼び出して課題文を生成し、全基準の評価とリーダーボード記録を一括実行します。"
+                    "Google・OpenAI・Anthropic の最新主要モデル（またはカスタム／Ollamaモデル）を選んで課題文を生成し、"
+                    "全基準の評価とリーダーボード記録を一括実行します。"
                 ).classes("text-sm text-gray-600 mb-2")
 
-                with ui.row().classes("w-full gap-4 items-end"):
-                    r_targets = ui.input(
-                        label="生成対象モデル（カンマ区切りで複数指定可）",
-                        value="gemini:gemini-2.5-flash",
-                        placeholder="例: gemini:gemini-2.5-flash, ollama:qwen2.5:7b",
-                    ).classes("w-96")
+                # --- 3-Provider Major Model Picker ---
+                default_selected = set(_default_selected_cloud_specs())
+                model_checkboxes: dict[str, Any] = {}
+                selected_summary_box: Any = None
+                r_custom_targets: Any = None
+
+                def _refresh_selected_summary() -> None:
+                    if selected_summary_box is None:
+                        return
+                    custom_val = r_custom_targets.value if r_custom_targets is not None else ""
+                    chosen = _collect_target_specs(
+                        [sp for sp, cb in model_checkboxes.items() if cb.value],
+                        custom_val or "",
+                    )
+                    selected_summary_box.clear()
+                    with selected_summary_box:
+                        ui.label(f"選択中のモデル ({len(chosen)}件):").classes("text-xs font-semibold text-slate-600")
+                        if not chosen:
+                            ui.label("未選択（上のチェックボックスか下のカスタム欄で1つ以上選択してください）").classes(
+                                "text-xs text-amber-700"
+                            )
+                        else:
+                            for sp in chosen:
+                                prov_key = sp.split(":", 1)[0].lower()
+                                badge_col = _PROVIDER_ACCENT.get(prov_key, ("", "indigo"))[1]
+                                ui.badge(sp, color=badge_col).props("outline")
+
+                def _apply_preset_selection(specs_to_select: tuple[str, ...]) -> None:
+                    target_set = set(specs_to_select)
+                    for sp, cb in model_checkboxes.items():
+                        cb.value = sp in target_set
+                    _refresh_selected_summary()
+
+                with ui.row().classes("w-full items-center justify-between flex-wrap gap-2 mb-2"):
+                    ui.label("1. 生成対象モデルを選択（複数選択で横並び比較）").classes("text-sm font-bold text-slate-800")
+                    with ui.row().classes("gap-2 flex-wrap"):
+                        ui.button(
+                            "3社バランス主力セット",
+                            on_click=lambda: _apply_preset_selection(_QUICK_PRESET_BALANCED),
+                        ).props("outline size=sm color=primary")
+                        ui.button(
+                            "3社フラッグシップセット",
+                            on_click=lambda: _apply_preset_selection(_QUICK_PRESET_FLAGSHIP),
+                        ).props("outline size=sm color=indigo")
+                        ui.button(
+                            "選択を全解除",
+                            on_click=lambda: _apply_preset_selection(()),
+                        ).props("flat size=sm")
+
+                with ui.grid(columns=3).classes("w-full gap-3"):
+                    for prov in CLOUD_PROVIDERS:
+                        border_cls, badge_col = _PROVIDER_ACCENT[prov]
+                        configured = is_provider_configured(prov)
+                        with ui.card().classes(f"w-full p-3 border-t-4 {border_cls} bg-white"):
+                            with ui.row().classes("w-full items-center justify-between mb-1"):
+                                ui.label(PROVIDER_LABELS[prov]).classes("text-sm font-bold text-slate-800")
+                                if configured:
+                                    ui.badge("APIキー設定済", color="green").props("dense")
+                                else:
+                                    ui.badge("キー未設定 (.env)", color="grey").props("dense outline")
+
+                            with ui.column().classes("w-full gap-1"):
+                                for preset in MODEL_CATALOG[prov]:
+                                    with ui.row().classes("w-full items-start gap-1 no-wrap py-0.5"):
+                                        cb = ui.checkbox(
+                                            value=(preset.spec in default_selected),
+                                            on_change=lambda _: _refresh_selected_summary(),
+                                        ).props("dense")
+                                        model_checkboxes[preset.spec] = cb
+                                        with ui.column().classes("gap-0 flex-1 min-w-0"):
+                                            with ui.row().classes("items-center gap-1.5 flex-wrap"):
+                                                ui.label(preset.display_name).classes("text-xs font-semibold text-slate-800")
+                                                ui.label(preset.model_id).classes("text-[11px] font-mono text-slate-400")
+                                            ui.label(preset.description).classes("text-[11px] text-slate-500 leading-tight")
+
+                selected_summary_box = ui.row().classes("w-full items-center gap-2 flex-wrap mt-2 mb-1")
+
+                with ui.row().classes("w-full gap-4 items-end mt-1"):
+                    r_custom_targets = ui.input(
+                        label="追加・カスタムモデル指定（任意：Ollama / 互換API / 任意ID・カンマ区切り）",
+                        placeholder="例: ollama:qwen2.5:7b, openai:custom-model=CustomLabel",
+                        on_change=lambda _: _refresh_selected_summary(),
+                    ).classes("flex-1 min-w-72").props("outlined dense clearable")
+                    r_baseurl = ui.input(
+                        label="カスタムBase URL（任意：Ollama / vLLM等）",
+                        placeholder="http://localhost:11434",
+                    ).classes("w-64").props("outlined dense clearable")
+
+                _refresh_selected_summary()
+
+                ui.separator().classes("my-3")
+
+                # --- Dataset & Execution Controls ---
+                ui.label("2. 評価データセット・反復回数").classes("text-sm font-bold text-slate-800 mb-1")
+                with ui.row().classes("w-full gap-4 items-end flex-wrap"):
                     ds_choices = {k: f"{k} ({v['count']}問)" for k, v in DATASET_CATALOG.items()}
                     ds_choices["custom_prompt"] = "単発カスタムプロンプト"
-                    r_dataset = ui.select(ds_choices, value="ja-quick-6", label="評価データセット").classes("w-60")
+                    r_dataset = ui.select(ds_choices, value="ja-quick-6", label="評価データセット").classes("w-64")
                     r_trials = ui.number(label="反復回数 (trials)", value=1, min=1, max=5, precision=0).classes("w-36")
-                    r_temp = ui.number(label="Temperature", value=0.7, min=0.0, max=1.5, step=0.1).classes("w-32")
+                    r_record_lb = ui.checkbox("結果をリーダーボードに保存する", value=True)
 
                 r_custom_prompt = ui.textarea(
                     label="単発カスタムプロンプト（上で『単発カスタムプロンプト』を選んだ場合に使用）",
                     placeholder="例: 取引先に資料送付が明日午前になるお詫びメールを書いてください",
                 ).classes("w-full mt-2").props("rows=2 outlined")
 
-                with ui.row().classes("w-full gap-4 items-center my-2"):
-                    r_baseurl = ui.input(label="カスタムBase URL（任意：Ollama / vLLM等）", placeholder="http://localhost:11434").classes("w-72")
-                    r_judge = ui.select(_JUDGE_OPTIONS, value="none", label="LLM採点の併用").classes("w-64")
-                    r_record_lb = ui.checkbox("結果をリーダーボードに保存する", value=True)
+                # --- Customizable Inference Parameters (Model Defaults by Default) ---
+                ui.label("3. 推論パラメータ設定（基本: モデル既定値／必要な項目のみカスタマイズ）").classes(
+                    "text-sm font-bold text-slate-800 mt-3 mb-1"
+                )
+                r_params_panel = _create_inference_params_panel(
+                    "生成モデルの推論パラメータ",
+                    include_system_prompt=True,
+                    include_penalties=True,
+                    compact=False,
+                )
 
-                r_status = ui.label("").classes("text-sm text-indigo-700 font-medium")
+                # --- Optional LLM Judge ---
+                ui.label("4. LLM採点の併用（任意）").classes("text-sm font-bold text-slate-800 mt-3 mb-1")
+                r_judge_ctrl = _create_judge_selector("LLM採点の併用")
+
+                r_status = ui.label("").classes("text-sm text-indigo-700 font-medium mt-2")
                 r_out_box = ui.column().classes("w-full gap-4 mt-2")
 
                 async def on_run_bench() -> None:
-                    specs = [s.strip() for s in r_targets.value.split(",") if s.strip()]
+                    specs = _collect_target_specs(
+                        [sp for sp, cb in model_checkboxes.items() if cb.value],
+                        r_custom_targets.value or "",
+                    )
                     if not specs:
-                        ui.notify("対象モデルを指定してください", type="warning")
+                        ui.notify("対象モデルを1つ以上選択または入力してください", type="warning")
                         return
-                    r_status.text = "モデルAPI呼び出し・評価を実行中..."
+                    try:
+                        inf_params = r_params_panel["read"]()
+                        j_cfg = r_judge_ctrl["get_config"]()
+                    except Exception as exc:
+                        ui.notify(f"パラメータ設定エラー: {exc}", type="negative")
+                        return
+
+                    r_status.text = (
+                        f"モデルAPI呼び出し・評価を実行中... "
+                        f"（対象: {len(specs)}モデル / 推論設定: {_format_inference_params_summary(inf_params)}）"
+                    )
                     try:
                         cfgs = [
                             ModelEndpointConfig.from_target_spec(
                                 sp,
-                                base_url=r_baseurl.value.strip() or None,
-                                temperature=float(r_temp.value or 0.7),
+                                base_url=(r_baseurl.value or "").strip() or None,
+                                temperature=inf_params["temperature"],
+                                top_p=inf_params["top_p"],
+                                top_k=inf_params["top_k"],
+                                max_tokens=inf_params["max_tokens"],
+                                reasoning_effort=inf_params["reasoning_effort"],
+                                seed=inf_params["seed"],
+                                frequency_penalty=inf_params["frequency_penalty"],
+                                presence_penalty=inf_params["presence_penalty"],
+                                extra_params=inf_params["extra_params"],
+                                system_prompt=inf_params["system_prompt"],
+                                timeout_seconds=inf_params["timeout_seconds"],
                             )
                             for sp in specs
                         ]
@@ -402,11 +993,6 @@ def create_web_app(leaderboard_path: str | Path = DEFAULT_LEADERBOARD_PATH) -> N
                         else:
                             ds_name, tasks = get_dataset_tasks(r_dataset.value)
 
-                        j_cfg = (
-                            JudgeConfig(provider=r_judge.value)  # type: ignore[arg-type]
-                            if r_judge.value != "none"
-                            else None
-                        )
                         corpus = await asyncio.to_thread(
                             run_generation_benchmark,
                             cfgs,
@@ -428,7 +1014,7 @@ def create_web_app(leaderboard_path: str | Path = DEFAULT_LEADERBOARD_PATH) -> N
                         r_status.text = f"エラー: {exc}"
                         ui.notify(f"実行エラー: {exc}", type="negative")
 
-                ui.button("API生成＆ベンチマークを実行", on_click=on_run_bench, color="primary").classes("my-2")
+                ui.button("API生成＆ベンチマークを実行", on_click=on_run_bench, color="primary").classes("my-3")
 
             # ==============================================================
             # Tab 4: Persistent Leaderboard + Interactive Weight Simulator
@@ -496,10 +1082,15 @@ def create_web_app(leaderboard_path: str | Path = DEFAULT_LEADERBOARD_PATH) -> N
                             return
                         rows = []
                         for idx, e in enumerate(entries, start=1):
+                            inf_meta = dict(e.inference_params or {})
+                            if e.temperature is not None and "temperature" not in inf_meta:
+                                inf_meta["temperature"] = e.temperature
+                            params_str = _format_inference_params_summary(inf_meta) if inf_meta else "既定値"
                             row: dict[str, Any] = {
                                 "rank": idx,
                                 "model": e.model_label,
                                 "dataset": e.dataset,
+                                "params": params_str,
                                 "count": e.document_count,
                                 "gate": f"{e.quality_gate_pass_rate * 100:.0f}%",
                                 "weighted": f"{e.weighted_score(weights):.2f}",
@@ -515,6 +1106,7 @@ def create_web_app(leaderboard_path: str | Path = DEFAULT_LEADERBOARD_PATH) -> N
                             {"name": "rank", "label": "#", "field": "rank", "align": "right", "sortable": True},
                             {"name": "model", "label": "モデル", "field": "model", "align": "left", "sortable": True},
                             {"name": "dataset", "label": "データセット", "field": "dataset", "align": "center", "sortable": True},
+                            {"name": "params", "label": "推論設定", "field": "params", "align": "left"},
                             {"name": "gate", "label": "前提合格", "field": "gate", "align": "right"},
                             {"name": "U1", "label": "U1", "field": "U1", "align": "right", "sortable": True},
                             {"name": "U2", "label": "U2", "field": "U2", "align": "right", "sortable": True},

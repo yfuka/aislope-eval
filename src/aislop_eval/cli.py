@@ -30,7 +30,7 @@ from aislop_eval.llm.judge import (
     apply_llm_judge_to_document,
     judge_pairwise_position_swapped,
 )
-from aislop_eval.llm.providers import ModelEndpointConfig
+from aislop_eval.llm.providers import REASONING_EFFORT_CHOICES, ModelEndpointConfig
 from aislop_eval.reporting.human_sheet import generate_blind_human_sheet
 from aislop_eval.reporting.markdown import (
     render_json_report,
@@ -176,6 +176,14 @@ def _add_judge_and_output_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("--judge-model", default=None, help="LLM採点に使うモデル名")
     parser.add_argument("--judge-base-url", default=None, help="LLM採点用のカスタムエンドポイントURL")
+    parser.add_argument("--judge-temperature", type=float, default=None, help="LLM採点時のTemperature（未指定でモデル既定）")
+    parser.add_argument("--judge-max-tokens", type=int, default=None, help="LLM採点時の最大トークン数（未指定でモデル既定）")
+    parser.add_argument(
+        "--judge-reasoning-effort",
+        choices=list(REASONING_EFFORT_CHOICES),
+        default=None,
+        help="LLM採点時の推論の深さ（未指定でモデル既定）",
+    )
     parser.add_argument(
         "--format",
         choices=["terminal", "json", "markdown"],
@@ -231,7 +239,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--target",
         action="append",
         required=True,
-        help="生成対象モデル（複数回指定可。例: gemini:gemini-2.5-flash, openai:gpt-4o-mini, ollama:qwen2.5:7b）",
+        help="生成対象モデル（複数回指定可。例: gemini:gemini-3.8-flash, openai:gpt-6.2-sol, anthropic:claude-sonnet-5-5, ollama:qwen2.5:7b）",
     )
     p_run.add_argument(
         "-d",
@@ -243,8 +251,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--prompts", default=None, help="自作タスク定義 .jsonl / .json パス")
     p_run.add_argument("-p", "--prompt", default=None, help="単発で生成・評価するプロンプト文字列")
     p_run.add_argument("-n", "--trials", type=int, default=1, help="1課題あたりの反復生成回数")
-    p_run.add_argument("--temperature", type=float, default=0.7, help="生成時のTemperature")
-    p_run.add_argument("--max-tokens", type=int, default=1024, help="最大生成トークン数")
+    p_run.add_argument("--temperature", type=float, default=None, help="生成時のTemperature（未指定でモデル既定値）")
+    p_run.add_argument("--top-p", type=float, default=None, help="生成時のTop-P（未指定でモデル既定値）")
+    p_run.add_argument("--top-k", type=int, default=None, help="生成時のTop-K（未指定でモデル既定値）")
+    p_run.add_argument("--max-tokens", type=int, default=None, help="最大生成トークン数（未指定でモデル既定値）")
+    p_run.add_argument(
+        "--reasoning-effort",
+        choices=list(REASONING_EFFORT_CHOICES),
+        default=None,
+        help="推論・思考の深さ（未指定でモデル既定値）",
+    )
+    p_run.add_argument("--seed", type=int, default=None, help="乱数シード（未指定でモデル既定値）")
+    p_run.add_argument("--frequency-penalty", type=float, default=None, help="Frequency Penalty（未指定でモデル既定値）")
+    p_run.add_argument("--presence-penalty", type=float, default=None, help="Presence Penalty（未指定でモデル既定値）")
+    p_run.add_argument("--timeout", type=float, default=120.0, help="APIタイムアウト秒数（既定: 120）")
     p_run.add_argument("--system-prompt", default="", help="生成モデルに渡すシステムプロンプト")
     p_run.add_argument("--base-url", default=None, help="生成モデルのカスタムURL")
     p_run.add_argument("--api-key-env", default=None, help="APIキー環境変数名の指定")
@@ -334,6 +354,9 @@ def _build_judge_cfg(args: argparse.Namespace) -> JudgeConfig | None:
         provider=args.judge,
         model=args.judge_model,
         base_url=args.judge_base_url,
+        temperature=getattr(args, "judge_temperature", None),
+        max_tokens=getattr(args, "judge_max_tokens", None),
+        reasoning_effort=getattr(args, "judge_reasoning_effort", None),
     )
 
 
@@ -410,8 +433,15 @@ def run_cli(argv: list[str] | None = None) -> int:
                     base_url=args.base_url,
                     api_key_env=args.api_key_env,
                     temperature=args.temperature,
+                    top_p=args.top_p,
+                    top_k=args.top_k,
                     max_tokens=args.max_tokens,
+                    reasoning_effort=args.reasoning_effort,
+                    seed=args.seed,
+                    frequency_penalty=args.frequency_penalty,
+                    presence_penalty=args.presence_penalty,
                     system_prompt=args.system_prompt,
+                    timeout_seconds=args.timeout,
                 )
                 for spec in args.target
             ]

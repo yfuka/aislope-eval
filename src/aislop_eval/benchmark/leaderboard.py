@@ -43,7 +43,7 @@ class LeaderboardStore:
         *,
         dataset: str,
         trials: int,
-        temperature: float,
+        temperature: float | None = None,
         judge_used: str = "none",
         notes: str = "",
         replace_same_model_dataset: bool = True,
@@ -57,12 +57,18 @@ class LeaderboardStore:
         added: list[LeaderboardEntry] = []
 
         for m_label, info in corpus.model_summaries.items():
-            # Infer provider/model_name from matching document metadata if available
+            # Infer provider/model_name/inference_params from matching document metadata if available
             prov, m_name = "", m_label
+            model_temp = temperature
+            model_inf_params: dict = {}
             for doc in corpus.documents:
                 if doc.generation_meta and doc.generation_meta.get("model_label") == m_label:
                     prov = str(doc.generation_meta.get("provider", ""))
                     m_name = str(doc.generation_meta.get("model", m_label))
+                    if "temperature" in doc.generation_meta:
+                        model_temp = doc.generation_meta.get("temperature")
+                    if isinstance(doc.generation_meta.get("inference_params"), dict):
+                        model_inf_params = dict(doc.generation_meta["inference_params"])
                     break
 
             entry = LeaderboardEntry(
@@ -70,7 +76,7 @@ class LeaderboardStore:
                 recorded_at=now_iso,
                 dataset=dataset or "custom",
                 trials=trials,
-                temperature=temperature,
+                temperature=model_temp,
                 judge_used=judge_used,
                 model_label=m_label,
                 provider=prov,
@@ -86,6 +92,7 @@ class LeaderboardStore:
                 mean_chars=float(info.get("mean_chars", 0.0)),
                 mean_latency_ms=int(info.get("mean_latency_ms", 0)),
                 notes=notes,
+                inference_params=model_inf_params,
             )
             if replace_same_model_dataset:
                 existing = [
