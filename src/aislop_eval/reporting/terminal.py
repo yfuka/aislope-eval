@@ -1,4 +1,4 @@
-"""Rich terminal formatters for evaluation reports, leaderboards, and datasets."""
+"""Rich terminal formatters for native readability reports, leaderboards, and datasets."""
 
 from __future__ import annotations
 
@@ -17,18 +17,34 @@ from aislop_eval.core.models import (
 )
 
 GRADE_STYLE = {
-    "good": ("green", "◎ 自然"),
-    "warn": ("yellow", "△ ややAI風"),
-    "bad": ("red", "× 強いAI臭"),
+    "good": ("green", "◎ 読みやすい"),
+    "warn": ("yellow", "△ やや読みづらい"),
+    "bad": ("red", "× 読みづらい"),
 }
 
 
 def scope_label(scope: str) -> str:
+    if scope == "core":
+        return "コア4軸"
+    if scope == "conditional":
+        return "場面適合"
+    if scope == "diagnostic":
+        return "補助診断"
     if scope == "universal":
         return "言語共通"
     if scope == "japanese":
         return "日本語特有"
     return "複数出力"
+
+
+def _leaderboard_columns(entries: list[LeaderboardEntry]) -> list[str]:
+    has_new = any(
+        any(k in e.criterion_means for k in ("L1", "L2", "L3", "L4"))
+        for e in entries
+    )
+    if has_new or not entries:
+        return ["L1", "L2", "L3", "L4", "P1", "U4"]
+    return ["U1", "U2", "U3", "U4", "J1", "J2", "J3"]
 
 
 def render_terminal_report(corpus: CorpusReport, console: Console | None = None) -> None:
@@ -47,19 +63,19 @@ def render_terminal_report(corpus: CorpusReport, console: Console | None = None)
         con.print(
             Panel(
                 f"[bold]評価文書数:[/bold] {len(corpus.documents)}件  |  "
-                f"[bold]共通④ 金太郎飴感 (U4):[/bold] [{color}]{u4.score:.2f} / 2.00 ({badge})[/{color}]\n"
+                f"[bold]複数出力の多様性 (補助診断 U4):[/bold] [{color}]{u4.score:.2f} / 2.00 ({badge})[/{color}]\n"
                 f"{u4.summary}\n"
                 f"[dim]冒頭類似度={u4.metrics.get('opener_similarity_mean', 0):.2f} / "
                 f"構文型重複={u4.metrics.get('syntactic_pos_overlap', 0):.2f} / "
                 f"2-gram多様性={u4.metrics.get('distinct_bigram_ratio', 0):.2f} / "
                 f"内容類似度={u4.metrics.get('content_tfidf_cosine', 0):.2f}[/dim]",
-                title="[bold cyan]複数出力コレクション評価サマリー[/bold cyan]",
+                title="[bold cyan]複数出力コレクション 補助診断サマリー[/bold cyan]",
                 border_style=color,
             )
         )
 
     if len(corpus.documents) >= 2:
-        overview = Table(title="文書別 スコア一覧 (0.0〜2.0: 高いほど自然)", box=box.SIMPLE_HEAVY)
+        overview = Table(title="文書別 読みやすさスコア一覧 (0.0〜2.0: 高いほど読みやすい)", box=box.SIMPLE_HEAVY)
         overview.add_column("文書ID", style="bold")
         overview.add_column("ジャンル", justify="center")
         overview.add_column("文字数", justify="right")
@@ -107,7 +123,7 @@ def _render_model_summaries_terminal(
 
     ds_title = f" [{dataset_name}]" if dataset_name else ""
     tbl = Table(
-        title=f"モデル別『AIっぽさ』比較プロファイル{ds_title} (0.0〜2.0: 高いほど自然)",
+        title=f"モデル別『読みやすさ』比較プロファイル{ds_title} (0.0〜2.0: 高いほど読みやすい)",
         box=box.ROUNDED,
     )
     tbl.add_column("モデル", style="bold cyan")
@@ -156,13 +172,26 @@ def _render_single_doc_terminal(doc: DocumentReport, con: Console) -> None:
         if doc.quality_gate.passed
         else f"[bold red]不合格: {'; '.join(doc.quality_gate.issues)}[/bold red]"
     )
+    diag = doc.diagnostic_signals or {}
+    diag_line = (
+        f"[dim]補助診断 (非減点): 文長平均={diag.get('sentence_length_mean', 0):.1f} / "
+        f"文長CV={diag.get('sentence_length_cv', 0):.2f} / "
+        f"語彙MATTR={diag.get('lexical_mattr', 0):.2f}"
+        + (
+            f" / yomiyasu候補={diag.get('yomiyasu_total_candidates', 0)}件 (v{diag.get('yomiyasu_version', '')})"
+            if "yomiyasu_version" in diag
+            else ""
+        )
+        + "[/dim]"
+    )
     con.print(
         Panel(
             f"[bold]ID:[/bold] {doc.doc_id}  |  [bold]言語:[/bold] {doc.language}  |  "
             f"[bold]ジャンル:[/bold] {doc.genre}  |  [bold]文字数:[/bold] {doc.char_count} "
             f"(散文 {doc.prose_char_count}字 / {doc.sentence_count}文)\n"
-            f"[bold]前提ゲート (事実・指示条件):[/bold] {gate_str}",
-            title=f"[bold]評価レポート: {doc.doc_id}[/bold]",
+            f"[bold]前提ゲート (事実・指示条件):[/bold] {gate_str}\n"
+            f"{diag_line}",
+            title=f"[bold]読みやすさ評価レポート: {doc.doc_id}[/bold]",
             border_style="blue",
         )
     )
@@ -170,9 +199,9 @@ def _render_single_doc_terminal(doc: DocumentReport, con: Console) -> None:
     tbl = Table(box=box.ROUNDED, show_lines=False)
     tbl.add_column("区分", style="dim", width=10)
     tbl.add_column("ID", style="bold", width=4)
-    tbl.add_column("評価基準", width=34)
+    tbl.add_column("評価軸", width=30)
     tbl.add_column("スコア", justify="right", width=11)
-    tbl.add_column("判定", width=12)
+    tbl.add_column("判定", width=16)
     tbl.add_column("主な計測値・コメント")
 
     for cid, cs in doc.criteria.items():
@@ -189,10 +218,10 @@ def _render_single_doc_terminal(doc: DocumentReport, con: Console) -> None:
     con.print(tbl)
 
     if doc.findings:
-        ftbl = Table(title=f"検出された問題箇所 ({len(doc.findings)}件)", box=box.SIMPLE)
+        ftbl = Table(title=f"検出された読みづらさ候補 ({len(doc.findings)}件)", box=box.SIMPLE)
         ftbl.add_column("行", justify="right", style="dim", width=4)
-        ftbl.add_column("基準", style="bold", width=5)
-        ftbl.add_column("種類", width=26)
+        ftbl.add_column("軸", style="bold", width=5)
+        ftbl.add_column("種類", width=28)
         ftbl.add_column("該当箇所と改善ヒント")
         for f in doc.findings[:12]:
             sev_col = "red" if f.severity == "high" else ("yellow" if f.severity == "warning" else "cyan")
@@ -210,14 +239,34 @@ def _render_pairwise_terminal(corpus: CorpusReport, con: Console) -> None:
         Panel(
             f"[bold]A:[/bold] {doc_a.doc_id} ({doc_a.char_count}字)   vs   "
             f"[bold]B:[/bold] {doc_b.doc_id} ({doc_b.char_count}字)",
-            title="[bold magenta]2文書 比較レポート (A vs B)[/bold magenta]",
+            title="[bold magenta]2文書 読みやすさ比較レポート (A vs B)[/bold magenta]",
             border_style="magenta",
         )
     )
 
-    tbl = Table(title="基準別スコア比較 (0.0〜2.0: 高いほど自然)", box=box.ROUNDED)
+    mp = pw.get("meaning_preservation")
+    if mp:
+        mp_col = "green" if mp.get("passed") else "red"
+        mp_badge = "合格 (重大リスクなし)" if mp.get("passed") else "要確認 (意味改変リスク検出)"
+        local_d = mp.get("local_diff") or {}
+        lines = [
+            f"[bold]意味保持ゲート ({mp.get('source', 'local')}):[/bold] [{mp_col}]{mp_badge}[/{mp_col}]",
+            str(mp.get("summary", "")),
+        ]
+        for r in (local_d.get("risks") or [])[:5]:
+            tag = "[red][高][/red]" if r.get("high_risk") else "[yellow][確認][/yellow]"
+            lines.append(f"  {tag} {r.get('message', '')}")
+        con.print(
+            Panel(
+                "\n".join(lines),
+                title="推敲前後 意味保持ゲート (yomiyasu_diff + LLM)",
+                border_style=mp_col,
+            )
+        )
+
+    tbl = Table(title="軸別スコア比較 (0.0〜2.0: 高いほど読みやすい)", box=box.ROUNDED)
     tbl.add_column("ID", style="bold")
-    tbl.add_column("評価基準")
+    tbl.add_column("評価軸")
     tbl.add_column(f"A: {doc_a.doc_id}", justify="right")
     tbl.add_column(f"B: {doc_b.doc_id}", justify="right")
     tbl.add_column("差分 (B - A)", justify="right")
@@ -240,9 +289,9 @@ def _render_pairwise_terminal(corpus: CorpusReport, con: Console) -> None:
             if abs(diff) < 0.10:
                 better = "[dim]同等[/dim]"
             elif diff > 0:
-                better = "[bold green]B が自然[/bold green]"
+                better = "[bold green]B が読みやすい[/bold green]"
             else:
-                better = "[bold cyan]A が自然[/bold cyan]"
+                better = "[bold cyan]A が読みやすい[/bold cyan]"
             tbl.add_row(k, name, f"{sa:.2f}", f"{sb:.2f}", diff_str, better)
         else:
             tbl.add_row(k, name, f"{sa:.2f}" if sa is not None else "-", f"{sb:.2f}" if sb is not None else "-", "-", "-")
@@ -278,9 +327,9 @@ def render_leaderboard_terminal(
         con.print("[yellow]リーダーボードの記録がまだありません（`aislop-eval run` で自動記録されます）。[/yellow]")
         return
 
-    cols = ["U1", "U2", "U3", "U4", "J1", "J2", "J3"]
+    cols = _leaderboard_columns(entries)
     tbl = Table(
-        title=f"🏆 aislop-eval リーダーボード (並び順: {sort_by} / 0.0〜2.0 高いほど自然)",
+        title=f"🏆 aislop-eval 読みやすさリーダーボード (並び順: {sort_by} / 0.0〜2.0 高いほど読みやすい)",
         box=box.ROUNDED,
     )
     tbl.add_column("#", justify="right", style="dim")
@@ -316,8 +365,8 @@ def render_leaderboard_terminal(
 
     con.print(tbl)
     con.print(
-        "[dim]※ 参考平均は単純平均です。重み付けによって順位は入れ替わるため（SlopBench 2026）、"
-        "用途に応じて U1〜U4・J1〜J3 の個別列を確認してください。[/dim]"
+        "[dim]※ 参考平均はコア読みやすさ軸の平均です（U4多様性は独立の補助診断）。"
+        "用途に応じて L1〜L4・P1 の個別列を確認してください。[/dim]"
     )
 
 

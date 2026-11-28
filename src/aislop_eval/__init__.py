@@ -1,4 +1,4 @@
-"""aislop-eval: All-in-one generation, evaluation, leaderboard, and NiceGUI dashboard toolkit."""
+"""aislop-eval: Japanese native readability evaluation, generation benchmark, and NiceGUI toolkit."""
 
 from __future__ import annotations
 
@@ -25,9 +25,13 @@ from aislop_eval.core import (
     Language,
     LeaderboardEntry,
     QualityGateResult,
+    RevisionMeaningResult,
     SpanFinding,
+    YomiyasuLintOutcome,
+    check_revision_meaning_preservation,
     evaluate_document,
     evaluate_homogenization,
+    run_yomiyasu_lint,
 )
 from aislop_eval.llm import (
     DEFAULT_MODELS,
@@ -38,6 +42,7 @@ from aislop_eval.llm import (
     ModelPreset,
     apply_llm_judge_to_document,
     build_api_request,
+    evaluate_revision_meaning_preservation,
     generate_text_from_api,
     get_provider_model_options,
     judge_pairwise_position_swapped,
@@ -72,11 +77,15 @@ __all__ = [
     "ModelEndpointConfig",
     "ModelPreset",
     "QualityGateResult",
+    "RevisionMeaningResult",
     "SpanFinding",
+    "YomiyasuLintOutcome",
     "build_api_request",
+    "check_revision_meaning_preservation",
     "compare_texts",
     "evaluate_batch",
     "evaluate_homogenization",
+    "evaluate_revision_meaning_preservation",
     "evaluate_text",
     "generate_blind_human_sheet",
     "generate_text_from_api",
@@ -92,6 +101,7 @@ __all__ = [
     "render_markdown_report",
     "render_terminal_report",
     "run_generation_benchmark",
+    "run_yomiyasu_lint",
 ]
 
 
@@ -168,6 +178,7 @@ def compare_texts(
     audience: str = "",
     task_prompt: str = "",
     judge_config: JudgeConfig | None = None,
+    check_meaning_preservation: bool = False,
 ) -> CorpusReport:
     corpus = evaluate_batch_records(
         [{"id": id_a, "text": text_a}, {"id": id_b, "text": text_b}],
@@ -178,6 +189,13 @@ def compare_texts(
         judge_config=judge_config,
     )
     pw: dict[str, Any] = {"doc_a": id_a, "doc_b": id_b}
+    if check_meaning_preservation:
+        pw["meaning_preservation"] = evaluate_revision_meaning_preservation(
+            text_a,
+            text_b,
+            genre=genre,
+            config=judge_config,
+        )
     if judge_config is not None:
         pw["llm_pairwise"] = judge_pairwise_position_swapped(
             text_a,

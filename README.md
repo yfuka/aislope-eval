@@ -1,8 +1,11 @@
-# aislop-eval — 出力の「AIっぽさ」生成・評価・リーダーボード・Web基盤
+# aislop-eval — 日本語ネイティブにとっての「読みやすさ」生成・評価・比較・Web基盤
 
-先行研究の一次論文に基づき、LLMによる課題文の生成から「AIっぽさ（AI臭さ／AI Slop）」の多面評価、永続化リーダーボード管理、NiceGUI によるインタラクティブWeb診断までを一貫して提供するオールインワン評価ツールです。
+**「文法としてはおかしくないのに、わかりづらい・よみづらい」**文章の認知負荷を多面的に測る、オールインワン評価ツールです。
 
-評価基準の背景・既存ツールの整理・一次文献リストは [ai_likeness_evaluation_guide.md](./ai_likeness_evaluation_guide.md) を参照してください。
+多層読解モデル・自動読みやすさ評価（ARA）・ISO 24495-1（Plain Language）等の先行研究と、[nanaism/yomiyasu](https://github.com/nanaism/yomiyasu)（MIT License、無改変同梱）・`SudachiPy`・バイアス対策 `LLM-as-a-Judge` を組み合わせ、**コア4軸（L1 語句・表記 / L2 文構造 / L3 つながり・流れ / L4 簡潔さ）＋条件付き軸（P1 場面・読者適合）＋推敲前後の意味保持ゲート**で評価します。
+
+* 新しい評価基準の設計・一次文献・ルール分担の詳細は [readability_evaluation_guide.md](./readability_evaluation_guide.md) を参照してください。
+* 従来の「AIっぽさ（AI Slop）」整理は [ai_likeness_evaluation_guide.md](./ai_likeness_evaluation_guide.md) に残しています。
 
 ---
 
@@ -10,14 +13,16 @@
 
 ```text
 src/aislop_eval/
-├── core/                  # 評価モデル・散文前処理・日英パターン・Sudachi形態素/モーラ解析・多様性(U4)
+├── vendor/yomiyasu/       # nanaism/yomiyasu v3.4.1 無改変同梱 (MIT License / lint・diff・辞書)
+├── core/                  # 評価モデル・前処理・yomiyasuアダプタ・Sudachi解析・L1〜L4評価・多様性(U4)
 │   ├── models.py
 │   ├── preprocess.py
 │   ├── lexicon.py
 │   ├── ja_nlp.py
+│   ├── yomiyasu_adapter.py
 │   ├── evaluator.py
 │   └── diversity.py
-├── llm/                   # Gemini / OpenAI互換 / Anthropic / Ollama 共通クライアント & バイアス対策LLM採点
+├── llm/                   # Gemini / OpenAI互換 / Anthropic / Ollama 共通クライアント & バイアス対策LLM採点・意味保持ゲート
 │   ├── providers.py
 │   └── judge.py
 ├── benchmark/             # 評価データセット・API生成ベンチランナー・永続化リーダーボード
@@ -115,22 +120,22 @@ uv run aislop-eval run -m ollama:qwen2.5:7b --dataset ja-core-24
 ### 3. リーダーボードを表示・出力する（`leaderboard`）
 
 ```sh
-# ターミナルでリーダーボードを表示（任意の基準列でソート可能）
+# ターミナルでリーダーボードを表示（任意の基準列 L1〜L4 / P1 / U4 でソート可能）
 uv run aislop-eval leaderboard
-uv run aislop-eval leaderboard --dataset ja-core-24 --sort-by J3
+uv run aislop-eval leaderboard --dataset ja-core-24 --sort-by L2
 
 # Markdownファイルとして書き出す
 uv run aislop-eval leaderboard --format markdown -o LEADERBOARD.md
 ```
 
-### 4. 既存テキストの評価・A/B比較・ブラインド採点シート作成
+### 4. 既存テキストの評価・推敲前後のA/B比較・ブラインド採点シート作成
 
 ```sh
 # 単一または複数ファイル・JSONLの評価
-uv run aislop-eval check draft.md --genre business_email --audience "取引先担当者"
+uv run aislop-eval check draft.md --genre tech
 
-# 2つのファイルの比較（--judge 指定時はA/B順序入れ替え判定を実行）
-uv run aislop-eval compare before.md after.md --genre tech
+# 2つのファイルの比較（--revision 指定時は yomiyasu_diff による意味保持ゲートも実行）
+uv run aislop-eval compare before.md after.md --genre tech --revision
 
 # 人間評価用の匿名・ランダム順ブラインド採点シート生成
 uv run aislop-eval sheet results/runs.jsonl -o human_eval_sheet.md

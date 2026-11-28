@@ -43,6 +43,7 @@ from aislop_eval.core.models import CorpusReport, DocumentReport, EvalTask, Genr
 from aislop_eval.llm.judge import (
     JudgeConfig,
     apply_llm_judge_to_document,
+    evaluate_revision_meaning_preservation,
     judge_pairwise_position_swapped,
 )
 from aislop_eval.llm.providers import REASONING_EFFORT_CHOICES, ModelEndpointConfig
@@ -257,12 +258,12 @@ def _add_context_args(parser: argparse.ArgumentParser) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="aislop-eval",
-        description="出力の『AIっぽさ』を生成・評価・リーダーボード管理・Web可視化するオールインワン基盤",
+        description="日本語ネイティブにとっての『読みやすさ（L1〜L4＋条件付きP1）』を生成・評価・比較・可視化する基盤",
     )
     sub = parser.add_subparsers(dest="command")
 
     # 1. check
-    p_check = sub.add_parser("check", help="既存のテキスト・ファイル・JSONLの『AIっぽさ』を評価する")
+    p_check = sub.add_parser("check", help="既存のテキスト・ファイル・JSONLの『読みやすさ』を評価する")
     p_check.add_argument("targets", nargs="*", help="評価対象ファイル（.md/.txt/.jsonl）、ディレクトリ、または '-'")
     p_check.add_argument("-t", "--text", default=None, help="直接評価するテキスト文字列")
     p_check.add_argument("--text-field", default="text", help="JSONL入力時の本文キー名")
@@ -343,10 +344,15 @@ def build_parser() -> argparse.ArgumentParser:
     _add_judge_and_output_args(p_run)
 
     # 3. compare
-    p_cmp = sub.add_parser("compare", help="2つのテキストを基準別に横並び比較する")
-    p_cmp.add_argument("file_a", help="比較元ファイル A")
-    p_cmp.add_argument("file_b", help="比較先ファイル B")
+    p_cmp = sub.add_parser("compare", help="2つのテキストを読みやすさ軸で横並び比較する（--revision で意味保持ゲートも実行）")
+    p_cmp.add_argument("file_a", help="比較元ファイル A（推敲比較時は原文）")
+    p_cmp.add_argument("file_b", help="比較先ファイル B（推敲比較時は推敲文）")
     p_cmp.add_argument("--prompt", default="", help="元の指示プロンプト")
+    p_cmp.add_argument(
+        "--revision",
+        action="store_true",
+        help="推敲前後（原文→推敲文）として yomiyasu_diff（＋任意でLLM）による意味保持ゲートも検証する",
+    )
     _add_context_args(p_cmp)
     _add_judge_and_output_args(p_cmp)
 
@@ -355,7 +361,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_lb.add_argument("--dataset", default="all", help="データセット名で絞り込み（既定: all）")
     p_lb.add_argument(
         "--sort-by",
-        choices=["mean", "gate", "U1", "U2", "U3", "U4", "J1", "J2", "J3"],
+        choices=["mean", "gate", "L1", "L2", "L3", "L4", "P1", "U4", "U1", "U2", "U3", "J1", "J2", "J3"],
         default="mean",
         help="並び替え基準列（既定: mean）",
     )
@@ -612,6 +618,7 @@ def run_cli(argv: list[str] | None = None) -> int:
             rec_b = _load_inputs([args.file_b], None)[0]
 
             def _do_compare() -> CorpusReport:
+                txt_a, txt_b = str(rec_a["text"]), str(rec_b["text"])
                 if j_cfg is None:
                     cmp_corpus = evaluate_batch_records(
                         [rec_a, rec_b],
@@ -621,10 +628,18 @@ def run_cli(argv: list[str] | None = None) -> int:
                         task_prompt=args.prompt,
                         judge_config=None,
                     )
-                    cmp_corpus.pairwise_comparison = {"doc_a": rec_a["id"], "doc_b": rec_b["id"]}
+                    pw_payload: dict[str, Any] = {"doc_a": rec_a["id"], "doc_b": rec_b["id"]}
+                    if args.revision:
+                        pw_payload["meaning_preservation"] = evaluate_revision_meaning_preservation(
+                            txt_a,
+                            txt_b,
+                            genre=args.genre,
+                            config=None,
+                        )
+                    cmp_corpus.pairwise_comparison = pw_payload
                     return cmp_corpus
 
-                # Run local evaluation + parallel LLM judging (A, B, pairwise A/B & B/A)
+                # Run local evaluation + parallel LLM judging (A, B, pairwise, optional meaning preservation)
                 base_corpus = evaluate_batch_records(
                     [rec_a, rec_b],
                     language=lang,
@@ -634,8 +649,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                     judge_config=None,
                 )
                 doc_a, doc_b = base_corpus.documents[0], base_corpus.documents[1]
-                txt_a, txt_b = str(rec_a["text"]), str(rec_b["text"])
-                with ThreadPoolExecutor(max_workers=3, thread_name_prefix="aislop-cmp") as pool:
+                with ThreadPoolExecutor(max_workers=4, thread_name_prefix="aislop-cmp") as pool:
                     fa = pool.submit(apply_llm_judge_to_document, txt_a, doc_a, j_cfg, args.prompt)
                     fb = pool.submit(apply_llm_judge_to_document, txt_b, doc_b, j_cfg, args.prompt)
                     fpw = pool.submit(
@@ -648,13 +662,28 @@ def run_cli(argv: list[str] | None = None) -> int:
                         task_prompt=args.prompt,
                         parallel=True,
                     )
+                    fmp = (
+                        pool.submit(
+                            evaluate_revision_meaning_preservation,
+                            txt_a,
+                            txt_b,
+                            genre=args.genre,
+                            config=j_cfg,
+                        )
+                        if args.revision
+                        else None
+                    )
                     base_corpus.documents = [fa.result(), fb.result()]
                     pw_res = fpw.result()
-                base_corpus.pairwise_comparison = {
+                    mp_res = fmp.result() if fmp is not None else None
+                pw_dict: dict[str, Any] = {
                     "doc_a": rec_a["id"],
                     "doc_b": rec_b["id"],
                     "llm_pairwise": pw_res,
                 }
+                if mp_res is not None:
+                    pw_dict["meaning_preservation"] = mp_res
+                base_corpus.pairwise_comparison = pw_dict
                 return base_corpus
 
             if args.format == "terminal" and j_cfg is not None:

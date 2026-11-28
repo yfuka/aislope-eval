@@ -4,6 +4,7 @@ from aislop_eval.llm.judge import (
     JudgeConfig,
     apply_llm_judge_to_document,
     call_llm_json,
+    evaluate_revision_meaning_preservation,
     judge_pairwise_position_swapped,
 )
 from aislop_eval.llm.providers import (
@@ -59,6 +60,7 @@ __all__ = [
     "build_api_request",
     "call_llm_json",
     "ensure_dotenv_loaded",
+    "evaluate_revision_meaning_preservation",
     "generate_text_from_api",
     "get_effective_base_url",
     "get_env_diagnostics",

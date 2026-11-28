@@ -54,6 +54,7 @@ class ParsedDocument:
     emoji_count: int = 0
     prose_paragraphs: list[str] = field(default_factory=list)
     prose_sentences: list[str] = field(default_factory=list)
+    all_sentences: list[str] = field(default_factory=list)
     prose_paragraph_sent_counts: list[int] = field(default_factory=list)
     char_count: int = 0
     prose_char_count: int = 0
@@ -170,10 +171,20 @@ def parse_document(text: str, language: Language | None = None) -> ParsedDocumen
             prose_sentences.extend(sents)
             prose_paragraph_sent_counts.append(len(sents))
 
-    if not prose_sentences and (bullet_items or numbered_items):
-        for item in bullet_items + numbered_items:
-            sents = split_sentences(item, lang)
-            prose_sentences.extend(sents)
+    list_sentences: list[str] = []
+    for item in bullet_items + numbered_items:
+        list_sentences.extend(split_sentences(item, lang))
+
+    if not prose_sentences and list_sentences:
+        prose_sentences.extend(list_sentences)
+
+    all_sentences = list(prose_sentences)
+    if list_sentences and prose_sentences is not list_sentences:
+        # Include list item sentences for structural readability checks even when prose exists.
+        seen_initial = set(all_sentences) if not prose_paragraphs else set()
+        for s in list_sentences:
+            if not seen_initial or s not in seen_initial:
+                all_sentences.append(s)
 
     non_ws_chars = len(re.sub(r"\s+", "", masked))
     prose_chars = sum(len(re.sub(r"\s+", "", s)) for s in prose_sentences)
@@ -193,6 +204,7 @@ def parse_document(text: str, language: Language | None = None) -> ParsedDocumen
         emoji_count=emoji_count,
         prose_paragraphs=prose_paragraphs,
         prose_sentences=prose_sentences,
+        all_sentences=all_sentences,
         prose_paragraph_sent_counts=prose_paragraph_sent_counts,
         char_count=non_ws_chars,
         prose_char_count=prose_chars,

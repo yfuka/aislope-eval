@@ -35,6 +35,7 @@ from aislop_eval.core.models import CorpusReport, DocumentReport, EvalTask, Genr
 from aislop_eval.llm.judge import (
     JudgeConfig,
     apply_llm_judge_to_document,
+    evaluate_revision_meaning_preservation,
     judge_pairwise_position_swapped,
 )
 from aislop_eval.llm.providers import (
@@ -75,9 +76,9 @@ _SAMPLE_NATURAL_JA = (
 )
 
 _GRADE_BADGE = {
-    "good": ("green", "◎ 自然"),
-    "warn": ("orange", "△ ややAI風"),
-    "bad": ("red", "× 強いAI臭"),
+    "good": ("green", "◎ 読みやすい"),
+    "warn": ("orange", "△ やや読みづらい"),
+    "bad": ("red", "× 読みづらい"),
 }
 
 _GENRE_OPTIONS = {
@@ -655,18 +656,24 @@ def _run_compare_evaluation(
     audience: str,
     judge_config: JudgeConfig | None,
     *,
+    check_meaning_preservation: bool = False,
     progress_callback: Callable[[int, int, str], None] | None = None,
-) -> tuple[DocumentReport, DocumentReport, dict[str, Any] | None]:
-    total_steps = 4 if judge_config is not None else 2
+) -> tuple[DocumentReport, DocumentReport, dict[str, Any] | None, dict[str, Any] | None]:
+    total_steps = (5 if check_meaning_preservation else 4) if judge_config is not None else (3 if check_meaning_preservation else 2)
     if progress_callback:
         progress_callback(0, total_steps, "Text_A / Text_B のローカル解析を実行中...")
 
     ra = evaluate_document(text_a, doc_id="Text_A", genre=genre, audience=audience)
     rb = evaluate_document(text_b, doc_id="Text_B", genre=genre, audience=audience)
     if judge_config is None:
+        mp_local = None
+        if check_meaning_preservation:
+            if progress_callback:
+                progress_callback(2, total_steps, "yomiyasu_diff で推敲前後の意味保持を検査中...")
+            mp_local = evaluate_revision_meaning_preservation(text_a, text_b, genre=genre, config=None)
         if progress_callback:
-            progress_callback(2, 2, "ローカル比較が完了しました")
-        return ra, rb, None
+            progress_callback(total_steps, total_steps, "ローカル比較が完了しました")
+        return ra, rb, None, mp_local
 
     cb_lock = threading.Lock()
     done_counter = {"n": 1}
@@ -708,15 +715,30 @@ def _run_compare_evaluation(
                 progress_callback(done_counter["n"], total_steps, "順序入替ペア判定 (A,B)/(B,A) が完了")
         return res
 
-    with ThreadPoolExecutor(max_workers=3, thread_name_prefix="aislop-cmp") as pool:
+    def _judge_mp() -> dict[str, Any]:
+        res = evaluate_revision_meaning_preservation(
+            text_a,
+            text_b,
+            genre=genre,
+            config=judge_config,
+        )
+        if progress_callback:
+            with cb_lock:
+                done_counter["n"] += 1
+                progress_callback(done_counter["n"], total_steps, "推敲前後の意味保持ゲート検査が完了")
+        return res
+
+    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="aislop-cmp") as pool:
         fa = pool.submit(_judge_a)
         fb = pool.submit(_judge_b)
         fpw = pool.submit(_judge_pw)
+        fmp = pool.submit(_judge_mp) if check_meaning_preservation else None
         ra = fa.result()
         rb = fb.result()
         pw = fpw.result()
+        mp = fmp.result() if fmp is not None else None
 
-    return ra, rb, pw
+    return ra, rb, pw, mp
 
 
 def _create_inference_params_panel(
@@ -1013,7 +1035,7 @@ def _render_corpus_cards(container: ui.element, corpus: CorpusReport) -> None:
             col, label = _GRADE_BADGE[u4.grade]
             with ui.card().classes("w-full border-l-4 border-indigo-500 bg-slate-50"):
                 with ui.row().classes("items-center justify-between w-full"):
-                    ui.label(f"共通④ 複数出力の金太郎飴感 (U4) — {len(corpus.documents)}件比較").classes("text-lg font-bold")
+                    ui.label(f"補助診断: 複数出力の多様性・均質化 (U4) — {len(corpus.documents)}件比較").classes("text-lg font-bold")
                     ui.badge(f"{u4.score:.2f} / 2.00  {label}", color=col).classes("text-sm px-3 py-1")
                 ui.label(u4.summary).classes("text-sm text-slate-700")
                 m = u4.metrics
@@ -1036,10 +1058,24 @@ def _render_corpus_cards(container: ui.element, corpus: CorpusReport) -> None:
                     else:
                         ui.badge(f"前提ゲート: 不合格 ({', '.join(doc.quality_gate.issues)})", color="red")
 
+                diag = doc.diagnostic_signals or {}
+                diag_txt = (
+                    f"補助診断（非減点）: 文長平均={diag.get('sentence_length_mean', 0):.1f} / "
+                    f"文長CV={diag.get('sentence_length_cv', 0):.2f} / "
+                    f"語彙MATTR={diag.get('lexical_mattr', 0):.2f}"
+                )
+                if "yomiyasu_version" in diag:
+                    diag_txt += f" / yomiyasu候補={diag.get('yomiyasu_total_candidates', 0)}件 (v{diag.get('yomiyasu_version', '')})"
+                ui.label(diag_txt).classes("text-xs text-slate-500")
+
                 with ui.grid(columns=2).classes("w-full gap-3 mt-2"):
                     for cid, cs in doc.criteria.items():
                         col, badge_txt = _GRADE_BADGE[cs.grade]
-                        scope_tag = "言語共通" if cs.scope == "universal" else "日本語特有"
+                        scope_tag = (
+                            "コア4軸"
+                            if cs.scope == "core"
+                            else ("場面適合" if cs.scope == "conditional" else "補助診断")
+                        )
                         with ui.card().classes("p-3 bg-gray-50"):
                             with ui.row().classes("items-center justify-between w-full"):
                                 ui.label(f"[{scope_tag}] {cid}: {cs.name}").classes("font-semibold text-sm")
@@ -1051,7 +1087,7 @@ def _render_corpus_cards(container: ui.element, corpus: CorpusReport) -> None:
 
                 if doc.findings:
                     ui.separator().classes("my-2")
-                    ui.label(f"🔍 検出された問題箇所 ({len(doc.findings)}件)").classes("font-semibold text-sm")
+                    ui.label(f"🔍 検出された読みづらさ候補 ({len(doc.findings)}件)").classes("font-semibold text-sm")
                     for f in doc.findings[:15]:
                         f_col = "red" if f.severity == "high" else ("orange" if f.severity == "warning" else "blue")
                         with ui.row().classes("w-full items-start gap-2 py-1 border-b border-gray-100"):
@@ -1069,13 +1105,13 @@ def create_web_app(leaderboard_path: str | Path = DEFAULT_LEADERBOARD_PATH) -> N
 
     @ui.page("/")
     def index_page() -> None:
-        ui.page_title("aislop-eval | AIっぽさ評価ダッシュボード")
+        ui.page_title("aislop-eval | 日本語ネイティブ読みやすさ評価ダッシュボード")
 
         with ui.header().classes("bg-slate-900 text-white items-center justify-between px-6 py-3"):
             with ui.row().classes("items-center gap-3"):
                 ui.label("aislop-eval").classes("text-xl font-bold tracking-wide")
-                ui.badge("言語共通4基準 ＋ 日本語特有3基準", color="indigo")
-            ui.label("先行研究に基づく『AIっぽさ』生成・評価オールインワン基盤").classes("text-xs text-slate-300")
+                ui.badge("コア4軸 L1–L4 ＋ 条件付き P1", color="indigo")
+            ui.label("文法は正しいのに『わかりづらい・よみづらい』を測るネイティブ読みやすさ評価基盤").classes("text-xs text-slate-300")
 
         with ui.tabs().classes("w-full bg-slate-100 px-4") as tabs:
             tab_check = ui.tab("check", label="📝 テキスト診断")
@@ -1241,16 +1277,17 @@ def create_web_app(leaderboard_path: str | Path = DEFAULT_LEADERBOARD_PATH) -> N
             # Tab 2: Pairwise A/B Compare
             # ==============================================================
             with ui.tab_panel(tab_compare):
-                ui.label("2つの文章（モデルA vs B、または推敲前 vs 推敲後）を7基準で横並び比較します。").classes(
+                ui.label("2つの文章（モデルA vs B、または推敲前 vs 推敲後）を読みやすさ軸 L1〜L4（＋P1）で横並び比較します。").classes(
                     "text-sm text-gray-600 mb-2"
                 )
                 with ui.grid(columns=2).classes("w-full gap-4"):
                     cmp_a = ui.textarea(label="テキスト A（例：推敲前 / モデルA）", value=_SAMPLE_SLOP_JA).props("rows=8 outlined")
                     cmp_b = ui.textarea(label="テキスト B（例：推敲後 / モデルB）", value=_SAMPLE_NATURAL_JA).props("rows=8 outlined")
 
-                with ui.row().classes("w-full gap-4 items-end my-2"):
-                    cmp_genre = ui.select(_GENRE_OPTIONS, value="essay", label="想定ジャンル").classes("w-56")
-                    cmp_aud = ui.input(label="想定読者・場面", placeholder="例: 取引先担当者").classes("w-64")
+                with ui.row().classes("w-full gap-4 items-end my-2 flex-wrap"):
+                    cmp_genre = ui.select(_GENRE_OPTIONS, value="tech", label="想定ジャンル").classes("w-56")
+                    cmp_aud = ui.input(label="想定読者・場面（入力時P1有効）", placeholder="例: 取引先担当者 / 開発チーム").classes("w-64")
+                    cmp_revision = ui.checkbox("推敲前後比較（yomiyasu_diff 意味保持ゲートを実行）", value=False)
 
                 cmp_judge_ctrl = _create_judge_selector("順序入替LLMペア判定")
 
@@ -1336,36 +1373,58 @@ def create_web_app(leaderboard_path: str | Path = DEFAULT_LEADERBOARD_PATH) -> N
                     _sync_cmp_status()
                     cmp_timer.activate()
                     try:
-                        ra, rb, pw = await asyncio.to_thread(
+                        ra, rb, pw, mp = await asyncio.to_thread(
                             _run_compare_evaluation,
                             cmp_a.value,
                             cmp_b.value,
                             cmp_genre.value,
                             cmp_aud.value,
                             jcfg,
+                            check_meaning_preservation=bool(cmp_revision.value),
                             progress_callback=cmp_tracker.update,
                         )
                         cmp_box.clear()
                         with cmp_box:
+                            if mp:
+                                mp_bg = "bg-emerald-50 border-emerald-300" if mp.get("passed") else "bg-rose-50 border-rose-300"
+                                mp_badge_col = "green" if mp.get("passed") else "red"
+                                mp_badge_txt = "意味保持: 合格" if mp.get("passed") else "意味保持: 要確認"
+                                with ui.card().classes(f"w-full border p-3 {mp_bg}"):
+                                    with ui.row().classes("items-center justify-between w-full"):
+                                        ui.label(f"🛡️ 推敲前後 意味保持ゲート ({mp.get('source', 'local')})").classes("font-bold text-sm")
+                                        ui.badge(mp_badge_txt, color=mp_badge_col)
+                                    ui.label(str(mp.get("summary", ""))).classes("text-xs text-slate-700")
+                                    for r in ((mp.get("local_diff") or {}).get("risks") or [])[:6]:
+                                        r_col = "text-rose-700" if r.get("high_risk") else "text-amber-800"
+                                        ui.label(f"• {r.get('message', '')}").classes(f"text-xs {r_col}")
+
                             rows = []
-                            for cid, ca in ra.criteria.items():
-                                sb = rb.criteria[cid].score if cid in rb.criteria else 0.0
-                                diff = round(sb - ca.score, 2)
-                                win = "同等" if abs(diff) < 0.10 else ("B が自然" if diff > 0 else "A が自然")
+                            all_keys = list(ra.criteria.keys())
+                            for k in rb.criteria:
+                                if k not in all_keys:
+                                    all_keys.append(k)
+                            for cid in all_keys:
+                                ca = ra.criteria.get(cid)
+                                cb = rb.criteria.get(cid)
+                                cname = (ca or cb).name if (ca or cb) else cid
+                                sa = ca.score if ca else 0.0
+                                sb = cb.score if cb else 0.0
+                                diff = round(sb - sa, 2)
+                                win = "同等" if abs(diff) < 0.10 else ("B が読みやすい" if diff > 0 else "A が読みやすい")
                                 rows.append(
                                     {
                                         "id": cid,
-                                        "name": ca.name,
-                                        "score_a": f"{ca.score:.2f}",
-                                        "score_b": f"{sb:.2f}",
-                                        "diff": f"{diff:+.2f}",
-                                        "winner": win,
+                                        "name": cname,
+                                        "score_a": f"{sa:.2f}" if ca else "-",
+                                        "score_b": f"{sb:.2f}" if cb else "-",
+                                        "diff": f"{diff:+.2f}" if (ca and cb) else "-",
+                                        "winner": win if (ca and cb) else "-",
                                     }
                                 )
                             ui.table(
                                 columns=[
                                     {"name": "id", "label": "ID", "field": "id", "align": "left"},
-                                    {"name": "name", "label": "評価基準", "field": "name", "align": "left"},
+                                    {"name": "name", "label": "評価軸", "field": "name", "align": "left"},
                                     {"name": "score_a", "label": "A スコア", "field": "score_a", "align": "right"},
                                     {"name": "score_b", "label": "B スコア", "field": "score_b", "align": "right"},
                                     {"name": "diff", "label": "差分 (B - A)", "field": "diff", "align": "right"},
@@ -2017,15 +2076,14 @@ def create_web_app(leaderboard_path: str | Path = DEFAULT_LEADERBOARD_PATH) -> N
 
                 with ui.expansion("🎛️ 重み付けシミュレーター（SlopBench式 感度確認）", value=False).classes("w-full bg-slate-50 mb-3"):
                     sliders: dict[str, Any] = {}
-                    with ui.grid(columns=4).classes("w-full gap-4 p-2"):
-                        for cid, cname in [
-                            ("U1", "U1 定番句・装飾"),
-                            ("U2", "U2 リズム単調さ"),
-                            ("U3", "U3 愛想・中身の濃さ"),
-                            ("U4", "U4 金太郎飴回避"),
-                            ("J1", "J1 直訳調のなさ"),
-                            ("J2", "J2 名詞連打・文末"),
-                            ("J3", "J3 敬語・距離感"),
+                    with ui.grid(columns=3).classes("w-full gap-4 p-2"):
+                        for cid, cname, default_w in [
+                            ("L1", "L1 語句・表記の明瞭さ", 1.0),
+                            ("L2", "L2 文構造の読みやすさ", 1.0),
+                            ("L3", "L3 つながり・流れ", 1.0),
+                            ("L4", "L4 簡潔さ", 1.0),
+                            ("P1", "P1 場面・読者適合（条件付き）", 1.0),
+                            ("U4", "U4 出力多様性（補助診断）", 0.0),
                         ]:
                             with ui.column().classes("gap-0"):
                                 ui.label(cname).classes("text-xs font-medium")
@@ -2033,7 +2091,7 @@ def create_web_app(leaderboard_path: str | Path = DEFAULT_LEADERBOARD_PATH) -> N
                                     min=0.0,
                                     max=3.0,
                                     step=0.5,
-                                    value=1.0,
+                                    value=default_w,
                                     on_change=lambda _: refresh_leaderboard_view(),
                                 ).props("label")
 
@@ -2069,7 +2127,7 @@ def create_web_app(leaderboard_path: str | Path = DEFAULT_LEADERBOARD_PATH) -> N
                                 "chars": f"{e.mean_chars:.0f}",
                                 "date": e.recorded_at[:16].replace("T", " "),
                             }
-                            for cid in ("U1", "U2", "U3", "U4", "J1", "J2", "J3"):
+                            for cid in ("L1", "L2", "L3", "L4", "P1", "U4"):
                                 val = e.u4_homogenization_score if cid == "U4" else e.criterion_means.get(cid)
                                 row[cid] = f"{float(val):.2f}" if val is not None else "-"
                             rows.append(row)
@@ -2080,13 +2138,12 @@ def create_web_app(leaderboard_path: str | Path = DEFAULT_LEADERBOARD_PATH) -> N
                             {"name": "dataset", "label": "データセット", "field": "dataset", "align": "center", "sortable": True},
                             {"name": "params", "label": "推論設定", "field": "params", "align": "left"},
                             {"name": "gate", "label": "前提合格", "field": "gate", "align": "right"},
-                            {"name": "U1", "label": "U1", "field": "U1", "align": "right", "sortable": True},
-                            {"name": "U2", "label": "U2", "field": "U2", "align": "right", "sortable": True},
-                            {"name": "U3", "label": "U3", "field": "U3", "align": "right", "sortable": True},
-                            {"name": "U4", "label": "U4", "field": "U4", "align": "right", "sortable": True},
-                            {"name": "J1", "label": "J1", "field": "J1", "align": "right", "sortable": True},
-                            {"name": "J2", "label": "J2", "field": "J2", "align": "right", "sortable": True},
-                            {"name": "J3", "label": "J3", "field": "J3", "align": "right", "sortable": True},
+                            {"name": "L1", "label": "L1 語句", "field": "L1", "align": "right", "sortable": True},
+                            {"name": "L2", "label": "L2 構文", "field": "L2", "align": "right", "sortable": True},
+                            {"name": "L3", "label": "L3 流れ", "field": "L3", "align": "right", "sortable": True},
+                            {"name": "L4", "label": "L4 簡潔", "field": "L4", "align": "right", "sortable": True},
+                            {"name": "P1", "label": "P1 場面", "field": "P1", "align": "right", "sortable": True},
+                            {"name": "U4", "label": "U4 多様性", "field": "U4", "align": "right", "sortable": True},
                             {"name": "weighted", "label": "重み付き平均", "field": "weighted", "align": "right", "sortable": True},
                             {"name": "chars", "label": "平均字数", "field": "chars", "align": "right"},
                             {"name": "date", "label": "記録日時", "field": "date", "align": "left"},

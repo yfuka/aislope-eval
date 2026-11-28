@@ -1,4 +1,4 @@
-"""Data models for tasks, evaluation reports, and leaderboard entries."""
+"""Data models for tasks, native readability reports, and leaderboard entries."""
 
 from __future__ import annotations
 
@@ -9,10 +9,11 @@ Language = Literal["ja", "en"]
 Genre = Literal["general", "tech", "business_email", "casual", "essay"]
 Grade = Literal["good", "warn", "bad"]
 Severity = Literal["info", "warning", "high"]
+CriterionScope = Literal["core", "conditional", "diagnostic", "universal", "japanese", "corpus"]
 
 
 def score_to_grade(score: float) -> Grade:
-    """Convert a 0.0-2.0 rubric score (higher = more natural) into a traffic-light grade."""
+    """Convert a 0.0-2.0 rubric score (higher = easier/more natural to read) into a grade."""
     if score >= 1.5:
         return "good"
     if score >= 0.8:
@@ -41,7 +42,7 @@ class EvalTask:
 
 @dataclass
 class SpanFinding:
-    """A concrete span in the text exhibiting an AI-like pattern."""
+    """A concrete span in the text causing reading friction or pragmatic mismatch."""
 
     criterion_id: str
     rule_id: str
@@ -70,11 +71,11 @@ class QualityGateResult:
 
 @dataclass
 class CriterionScore:
-    """Evaluation result for one of the 7 criteria (0.0-2.0 scale; 2.0 = natural)."""
+    """Evaluation result for one criterion (0.0-2.0 scale; 2.0 = easy/natural to read)."""
 
     criterion_id: str
     name: str
-    scope: Literal["universal", "japanese", "corpus"]
+    scope: CriterionScope
     score: float
     grade: Grade
     slop_intensity: float
@@ -83,13 +84,19 @@ class CriterionScore:
     metrics: dict[str, Any] = field(default_factory=dict)
     findings_count: int = 0
 
+    @property
+    def friction_intensity(self) -> float:
+        return self.slop_intensity
+
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        d = asdict(self)
+        d["friction_intensity"] = self.slop_intensity
+        return d
 
 
 @dataclass
 class DocumentReport:
-    """Full evaluation report for a single output text."""
+    """Full native-readability evaluation report for a single output text."""
 
     doc_id: str
     language: Language
@@ -102,6 +109,7 @@ class DocumentReport:
     paragraph_count: int
     quality_gate: QualityGateResult
     criteria: dict[str, CriterionScore]
+    diagnostic_signals: dict[str, Any] = field(default_factory=dict)
     raw_metrics: dict[str, Any] = field(default_factory=dict)
     findings: list[SpanFinding] = field(default_factory=list)
     llm_judge: dict[str, Any] | None = None
@@ -134,12 +142,13 @@ class DocumentReport:
                 "mean_criterion_score": self.mean_criterion_score,
                 "min_criterion_score": self.min_criterion_score,
                 "note": (
-                    "Scores are 0.0-2.0 per criterion (higher = more natural). "
-                    "Inspect individual criteria rather than relying on a single composite number."
+                    "Scores are 0.0-2.0 per criterion (higher = easier and more natural to read). "
+                    "Inspect L1-L4 (+ conditional P1) individually rather than relying on one composite number."
                 ),
             },
             "quality_gate": self.quality_gate.to_dict(),
             "criteria": {k: v.to_dict() for k, v in self.criteria.items()},
+            "diagnostic_signals": self.diagnostic_signals,
             "raw_metrics": self.raw_metrics,
             "findings": [f.to_dict() for f in self.findings],
             "llm_judge": self.llm_judge,
@@ -151,7 +160,7 @@ class DocumentReport:
 
 @dataclass
 class CorpusReport:
-    """Evaluation report across multiple texts (includes U4 collective homogenization)."""
+    """Evaluation report across multiple texts (includes U4 diversity diagnostic)."""
 
     documents: list[DocumentReport]
     homogenization: CriterionScore | None = None
@@ -198,6 +207,11 @@ class LeaderboardEntry:
 
     @property
     def reference_mean(self) -> float:
+        # For the native-readability schema (L1-L4 + optional P1), average only
+        # readability axes so U4 (diversity diagnostic) stays independent.
+        if any(k in self.criterion_means for k in ("L1", "L2", "L3", "L4")):
+            vals = [self.criterion_means[k] for k in ("L1", "L2", "L3", "L4", "P1") if k in self.criterion_means]
+            return round(sum(vals) / len(vals), 2) if vals else 0.0
         vals = list(self.criterion_means.values())
         if self.u4_homogenization_score is not None:
             vals.append(self.u4_homogenization_score)

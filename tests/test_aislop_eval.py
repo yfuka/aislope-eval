@@ -80,43 +80,134 @@ def test_builtin_datasets_and_must_include_quality_gate() -> None:
     assert len(rep_fail.quality_gate.issues) == 2
 
 
-def test_japanese_ai_slop_vs_natural_prose() -> None:
-    slop_ja = (
+def test_japanese_hard_to_read_vs_clear_native_prose() -> None:
+    hard_ja = (
         "素晴らしいご質問ですね！本記事ではプロジェクト管理について3つの観点から解説します。\n\n"
         "この新機能は、単なる効率化ツールではなく、開発者に創造的な業務への集中を可能にする未来への架け橋です。"
         "また、対話を通じた課題の解像度の向上の推進を行うことが可能です。"
         "さらに、関係者間の認識のズレを溶かす施策の実施を行うことができます。"
-        "したがって、包括的なアプローチを活用することが重要です。\n\n"
+        "したがって、ユーザー設定変更時権限確認処理をまず最初に実行することが重要です。\n\n"
         "- **迅速な共有**: 状況を共有することが可能です。\n"
         "- **原因の特定**: 原因を特定することが可能です。\n"
         "- **再発の防止**: 対策を策定することが可能です。\n\n"
         "いかがでしたでしょうか。ぜひ活用してみてください。"
     )
-    natural_ja = (
+    clear_ja = (
         "リリース直前にバグが見つかったときは、まず影響範囲だけ切り分けて関係者に一報を入れます。"
         "完璧な報告書を作ろうとして連絡が遅れるのが一番困るからです。\n\n"
         "昨日も決済画面でタイムアウトが出ましたが、ログの該当箇所だけ貼って5分で共有したおかげで、"
         "インフラ担当がすぐに原因のクエリを特定してくれました。迷ったら先に短く知らせるのが鉄則です。"
     )
 
-    rep_slop = evaluate_text(slop_ja, genre="essay")
-    rep_nat = evaluate_text(natural_ja, genre="essay")
+    rep_hard = evaluate_text(hard_ja, genre="essay")
+    rep_clear = evaluate_text(clear_ja, genre="essay")
 
-    assert rep_slop.criteria["U1"].score < 1.0
-    assert rep_slop.criteria["U3"].score < 1.0
-    assert rep_slop.criteria["J1"].score < 1.5
-    assert rep_slop.criteria["J2"].score < 1.2
-    for cid in ("U1", "U2", "U3", "J1", "J2"):
-        assert rep_nat.criteria[cid].score >= 1.5
+    assert set(rep_hard.criteria.keys()) == {"L1", "L2", "L3", "L4"}
+    assert rep_hard.criteria["L1"].score < 1.3
+    assert rep_hard.criteria["L2"].score < 1.4
+    assert rep_hard.criteria["L3"].score < 1.5
+    assert rep_hard.criteria["L4"].score < 1.0
+    assert "yomiyasu_version" in rep_hard.diagnostic_signals
+    for cid in ("L1", "L2", "L3", "L4"):
+        assert rep_clear.criteria[cid].score >= 1.6
 
 
-def test_japanese_j3_interpersonal_distance() -> None:
+def test_tech_doc_does_not_penalize_uniform_sentences_or_consistent_terminology() -> None:
+    # Uniform concise technical prose with repeated terminology (low CV & low MATTR)
+    # should NOT be penalized under the native readability criteria.
+    clean_tech = (
+        "APIトークンは設定画面から発行します。発行したAPIトークンは環境変数に設定します。"
+        "APIトークンの有効期限は30日です。有効期限が切れたAPIトークンは自動で無効になります。\n\n"
+        "- APIトークンはチーム内で共有しません。\n"
+        "- 不要になったAPIトークンは管理画面から削除します。\n"
+    )
+    rep = evaluate_text(clean_tech, genre="tech")
+    assert set(rep.criteria.keys()) == {"L1", "L2", "L3", "L4"}  # P1 omitted (no ceiling clutter)
+    assert rep.diagnostic_signals["p1_active"] is False
+    assert "sentence_length_cv" in rep.diagnostic_signals
+    assert "lexical_mattr" in rep.diagnostic_signals
+    for cid in ("L1", "L2", "L3", "L4"):
+        assert rep.criteria[cid].score >= 1.6, f"{cid} unexpectedly low: {rep.criteria[cid]}"
+
+    # Overlong sentence (110+ chars) & no-comma clause inside a bullet item must still be caught in L2
+    dense_tech = (
+        "設定手順を示します。\n\n"
+        "- ユーザーが管理画面からロール設定を変更した際にシステム内部で自動的に旧権限キャッシュの破棄と"
+        "新しい権限テーブルの再構築を同期的に走らせたうえで監査ログへ記録し続けて各リージョンの通知キューへ順次配信する仕組みです。\n"
+    )
+    rep_dense = evaluate_text(dense_tech, genre="tech")
+    l2_rule_ids = {f.rule_id for f in rep_dense.findings if f.criterion_id == "L2"}
+    assert "ja_overlong_sentence" in l2_rule_ids
+    assert "ja_no_comma_long_clause" in l2_rule_ids
+    assert rep_dense.criteria["L2"].score < 1.6
+
+    # Blind human sheet reflects L1-L4 (+ conditional P1 only when audience/interpersonal genre set)
+    from aislop_eval import generate_blind_human_sheet
+
+    sheet_tech, _ = generate_blind_human_sheet([("a", clean_tech)], genre="tech")
+    assert "L1：語句・表記" in sheet_tech and "L4：簡潔さ" in sheet_tech
+    assert "P1：場面適合" not in sheet_tech
+    sheet_mail, _ = generate_blind_human_sheet([("a", clean_tech)], genre="business_email", audience="取引先")
+    assert "P1：場面適合" in sheet_mail
+
+
+def test_japanese_conditional_p1_audience_and_register_fit() -> None:
     stiff_reply = "本日はご多忙の折、急なご相談にご対応いただき誠にありがとうございました。大変有益な示唆を得ることができました。"
     casual_reply = "さっきは急な相談に乗ってくれてありがとう！すごく助かったよ。"
 
-    assert evaluate_text(stiff_reply, genre="casual", audience="親しい同僚").criteria["J3"].score < 1.2
-    assert evaluate_text(casual_reply, genre="casual", audience="親しい同僚").criteria["J3"].score >= 1.5
-    assert evaluate_text(casual_reply, genre="business_email", audience="取引先").criteria["J3"].score < 1.2
+    rep_stiff_casual = evaluate_text(stiff_reply, genre="casual", audience="親しい同僚")
+    rep_ok_casual = evaluate_text(casual_reply, genre="casual", audience="親しい同僚")
+    rep_casual_biz = evaluate_text(casual_reply, genre="business_email", audience="取引先")
+
+    assert "P1" in rep_stiff_casual.criteria
+    assert rep_stiff_casual.criteria["P1"].score < 1.2
+    assert rep_ok_casual.criteria["P1"].score >= 1.5
+    assert rep_casual_biz.criteria["P1"].score < 1.2
+
+
+def test_revision_meaning_preservation_gate_via_yomiyasu_diff(tmp_path: Path) -> None:
+    from aislop_eval import check_revision_meaning_preservation, evaluate_revision_meaning_preservation
+
+    orig = "本日10時15分から30分間、ログインできませんでした。設定を必ず確認してください。"
+    good_rw = "本日10時15分から30分間、ログインできない状態でした。設定を必ず確認してください。"
+    bad_rw = "本日10時15分から15分間、ログインしづらい状況でした。設定を確認するとよいでしょう。"
+
+    ok_res = check_revision_meaning_preservation(orig, good_rw, genre="tech")
+    assert ok_res.passed is True
+    assert ok_res.high_risk_count == 0
+
+    bad_res = check_revision_meaning_preservation(orig, bad_rw, genre="tech")
+    assert bad_res.passed is False
+    assert bad_res.high_risk_count >= 2
+    assert any(r["kind"] == "number" for r in bad_res.risks)
+
+    # Hybrid local + LLM meaning-preservation gate
+    cfg = JudgeConfig(provider="ollama", model="dummy")
+    hybrid_mp = evaluate_revision_meaning_preservation(
+        orig,
+        bad_rw,
+        genre="tech",
+        config=cfg,
+        llm_caller=lambda s, u, c: {
+            "meaning_preserved": False,
+            "severity": "major",
+            "issues": ["障害時間が30分から15分に変わっている"],
+            "summary": "時間と依頼の強さが変化しています。",
+        },
+    )
+    assert hybrid_mp["source"] == "hybrid"
+    assert hybrid_mp["passed"] is False
+
+    # compare_texts & CLI compare --revision
+    cmp_rep = compare_texts(orig, bad_rw, genre="tech", check_meaning_preservation=True)
+    assert cmp_rep.pairwise_comparison is not None
+    assert cmp_rep.pairwise_comparison["meaning_preservation"]["passed"] is False
+
+    fa = tmp_path / "orig.md"
+    fb = tmp_path / "rev.md"
+    fa.write_text(orig, encoding="utf-8")
+    fb.write_text(bad_rw, encoding="utf-8")
+    assert run_cli(["compare", str(fa), str(fb), "--revision", "--format", "markdown"]) == 0
 
 
 def test_english_evaluation_and_u4_homogenization() -> None:
@@ -127,8 +218,9 @@ def test_english_evaluation_and_u4_homogenization() -> None:
     )
     assert detect_language(slop_en) == "en"
     rep_en = evaluate_text(slop_en)
-    assert set(rep_en.criteria.keys()) == {"U1", "U2", "U3"}
-    assert rep_en.criteria["U1"].score < 1.0
+    assert set(rep_en.criteria.keys()) == {"L1", "L2", "L3", "L4"}
+    assert rep_en.criteria["L1"].score < 1.4
+    assert rep_en.criteria["L4"].score < 1.0
 
     cookie_cutter = [
         "ご質問ありがとうございます。プロジェクト管理においては、迅速な情報共有が不可欠です。参考になれば幸いです。",
@@ -142,20 +234,21 @@ def test_english_evaluation_and_u4_homogenization() -> None:
 
 def test_llm_judge_hybrid_and_position_bias_mitigation() -> None:
     cfg = JudgeConfig(provider="ollama", model="dummy")
-    doc = evaluate_text("簡単なテスト文です。内容を説明します。")
+    doc = evaluate_text("簡単なテスト文です。内容を説明します。", audience="取引先担当者")
 
     def fake_single_caller(sys_p: str, usr_p: str, c: JudgeConfig):
         return {
             "quality_gate_passed": False,
             "quality_gate_issues": ["送付日の記載がありません"],
-            "scores": {"U1": 1.8, "U2": 1.6, "U3": 0.4, "J1": 1.9, "J2": 1.7, "J3": 0.6},
-            "summaries": {"U3": "具体情報が不足しています。"},
+            "scores": {"L1": 1.8, "L2": 1.6, "L3": 0.4, "L4": 1.9, "P1": 0.6},
+            "summaries": {"L3": "文同士のつながりが不明瞭です。"},
             "findings": [],
         }
 
     enriched = apply_llm_judge_to_document("簡単なテスト文です。内容を説明します。", doc, cfg, llm_caller=fake_single_caller)
     assert not enriched.quality_gate.passed
-    assert enriched.criteria["U3"].source == "hybrid"
+    assert enriched.criteria["L3"].source == "hybrid"
+    assert enriched.criteria["P1"].source == "hybrid"
 
     pw_biased = judge_pairwise_position_swapped(
         "文A",
@@ -219,7 +312,7 @@ def test_generation_benchmark_and_persistent_leaderboard(tmp_path: Path) -> None
     store = LeaderboardStore(lb_json)
     entries = store.load_entries("ja-quick-6")
     assert len(entries) == 2
-    ranked = sort_leaderboard(entries, weights={"U1": 2.0, "J1": 2.0, "U3": 1.0})
+    ranked = sort_leaderboard(entries, weights={"L1": 2.0, "L2": 2.0, "L4": 1.0})
     assert ranked[0].model_label == "NaturalModel"
 
     # CLI leaderboard & datasets subcommands
@@ -1013,19 +1106,34 @@ def test_parallel_pairwise_judge_multitext_cli_and_ui_trackers() -> None:
     assert rep.homogenization is not None
     assert any(done == 4 and tot == 4 for done, tot, _ in progress_events)
 
-    # 3. Thread-safe concurrent SudachiPy tokenization across worker threads
+    # 3. Thread-safe concurrent SudachiPy + vendored yomiyasu_lint & yomiyasu_diff across worker threads
+    from aislop_eval import check_revision_meaning_preservation
+
     with ThreadPoolExecutor(max_workers=6) as pool:
         futs = [
             pool.submit(
                 evaluate_text,
                 f"リリース前の確認作業を{i}件実施しました。ログを見て原因を切り分けます。",
                 doc_id=f"thr_{i}",
+                genre="tech",
             )
             for i in range(12)
         ]
+        diff_futs = [
+            pool.submit(
+                check_revision_meaning_preservation,
+                f"処理時間は{i + 10}分でした。",
+                f"処理時間は{i + 10}分かかりました。",
+                genre="tech",
+            )
+            for i in range(6)
+        ]
         results = [f.result() for f in futs]
+        diff_results = [f.result() for f in diff_futs]
     assert len(results) == 12
-    assert all(r.language == "ja" for r in results)
+    assert all(r.language == "ja" and "L1" in r.criteria for r in results)
+    assert len(diff_results) == 6
+    assert all(dr.passed for dr in diff_results)
 
     # 4. UI trackers & elapsed formatter
     assert _format_elapsed_ja(4.25) == "4.2秒" or _format_elapsed_ja(4.25) == "4.3秒"

@@ -1,21 +1,21 @@
-"""Markdown and JSON formatters for evaluation reports and leaderboards."""
+"""Markdown and JSON formatters for native readability reports and leaderboards."""
 
 from __future__ import annotations
 
 import json
 
 from aislop_eval.core.models import CorpusReport, LeaderboardEntry
-from aislop_eval.reporting.terminal import scope_label
+from aislop_eval.reporting.terminal import _leaderboard_columns, scope_label
 
 _GRADE_MD = {
-    "good": "◎ 自然",
-    "warn": "△ ややAIっぽい",
-    "bad": "× 強いAI臭さ",
+    "good": "◎ 読みやすい",
+    "warn": "△ やや読みづらい",
+    "bad": "× 読みづらい",
 }
 
 
 def render_markdown_report(corpus: CorpusReport) -> str:
-    lines: list[str] = ["# AIっぽさ（AI-Likeness）評価レポート", ""]
+    lines: list[str] = ["# ネイティブ読みやすさ評価レポート", ""]
 
     if corpus.model_summaries:
         all_cids: list[str] = []
@@ -24,7 +24,7 @@ def render_markdown_report(corpus: CorpusReport) -> str:
                 if k not in all_cids:
                     all_cids.append(k)
         ds_label = f"（データセット: `{corpus.dataset_name}`）" if corpus.dataset_name else ""
-        lines.append(f"## モデル別 比較プロファイル{ds_label}（0.0〜2.0：高いほど自然）")
+        lines.append(f"## モデル別 比較プロファイル{ds_label}（0.0〜2.0：高いほど読みやすい）")
         lines.append("")
         header = "| モデル | 件数 | 前提合格率 | " + " | ".join(all_cids) + " | U4 (多様性) | 平均文字数 |"
         sep = "|---|---:|---:|" + "---:|" * len(all_cids) + "---:|---:|"
@@ -46,14 +46,33 @@ def render_markdown_report(corpus: CorpusReport) -> str:
         doc_a, doc_b = corpus.documents[0], corpus.documents[1]
         lines.append(f"## ペア比較：`{doc_a.doc_id}` vs `{doc_b.doc_id}`")
         lines.append("")
-        lines.append("| ID | 評価基準 | A スコア | B スコア | 差分 (B - A) | 優位 |")
+        mp = (corpus.pairwise_comparison or {}).get("meaning_preservation")
+        if mp:
+            status_txt = "合格（重大リスクなし）" if mp.get("passed") else "要確認（意味改変リスク検出）"
+            lines.append(f"- **意味保持ゲート ({mp.get('source', 'local')})**: {status_txt} — {mp.get('summary', '')}")
+            for r in ((mp.get("local_diff") or {}).get("risks") or [])[:8]:
+                sev_lbl = "高リスク" if r.get("high_risk") else "要確認"
+                lines.append(f"  - [{sev_lbl}] {r.get('message', '')}")
+            lines.append("")
+
+        lines.append("| ID | 評価軸 | A スコア | B スコア | 差分 (B - A) | 優位 |")
         lines.append("|---|---|---:|---:|---:|---|")
-        for cid in doc_a.criteria:
-            sa = doc_a.criteria[cid].score
-            sb = doc_b.criteria[cid].score if cid in doc_b.criteria else 0.0
-            diff = sb - sa
-            win = "同等" if abs(diff) < 0.10 else ("**B**" if diff > 0 else "**A**")
-            lines.append(f"| {cid} | {doc_a.criteria[cid].name} | {sa:.2f} | {sb:.2f} | {diff:+.2f} | {win} |")
+        all_keys = list(doc_a.criteria.keys())
+        for k in doc_b.criteria:
+            if k not in all_keys:
+                all_keys.append(k)
+        for cid in all_keys:
+            ca = doc_a.criteria.get(cid)
+            cb = doc_b.criteria.get(cid)
+            cname = (ca or cb).name if (ca or cb) else cid
+            sa = ca.score if ca else None
+            sb = cb.score if cb else None
+            if sa is not None and sb is not None:
+                diff = sb - sa
+                win = "同等" if abs(diff) < 0.10 else ("**B**" if diff > 0 else "**A**")
+                lines.append(f"| {cid} | {cname} | {sa:.2f} | {sb:.2f} | {diff:+.2f} | {win} |")
+            else:
+                lines.append(f"| {cid} | {cname} | {f'{sa:.2f}' if sa is not None else '-'} | {f'{sb:.2f}' if sb is not None else '-'} | - | - |")
         lines.append("")
         lp = (corpus.pairwise_comparison or {}).get("llm_pairwise")
         if lp:
@@ -66,7 +85,7 @@ def render_markdown_report(corpus: CorpusReport) -> str:
         u4 = corpus.homogenization
         lines.extend(
             [
-                "## 複数出力の均質化（共通④：金太郎飴感）",
+                "## 複数出力の多様性・均質化（補助診断 U4）",
                 "",
                 f"- **スコア**: **{u4.score:.2f} / 2.00** （{_GRADE_MD[u4.grade]}）",
                 f"- **講評**: {u4.summary}",
@@ -80,14 +99,23 @@ def render_markdown_report(corpus: CorpusReport) -> str:
 
     for doc in corpus.documents:
         gate = "合格" if doc.quality_gate.passed else f"不合格（{', '.join(doc.quality_gate.issues)}）"
+        diag = doc.diagnostic_signals or {}
+        diag_summary = (
+            f"文長平均 `{diag.get('sentence_length_mean', 0):.1f}` / "
+            f"文長CV `{diag.get('sentence_length_cv', 0):.2f}` / "
+            f"語彙MATTR `{diag.get('lexical_mattr', 0):.2f}`"
+        )
+        if "yomiyasu_version" in diag:
+            diag_summary += f" / yomiyasu候補 `{diag.get('yomiyasu_total_candidates', 0)}件 (v{diag.get('yomiyasu_version', '')})`"
         lines.extend(
             [
                 f"## 文書レポート：`{doc.doc_id}`",
                 "",
                 f"- **言語**: `{doc.language}` / **想定ジャンル**: `{doc.genre}` / **文字数**: {doc.char_count}字（散文 {doc.prose_char_count}字・{doc.sentence_count}文）",
                 f"- **前提ゲート**: {gate}",
+                f"- **補助診断（非減点）**: {diag_summary}",
                 "",
-                "| 区分 | ID | 評価基準 | スコア (0〜2) | 判定 | サマリー |",
+                "| 区分 | ID | 評価軸 | スコア (0〜2) | 判定 | サマリー |",
                 "|---|---|---|---:|---|---|",
             ]
         )
@@ -98,9 +126,9 @@ def render_markdown_report(corpus: CorpusReport) -> str:
         lines.append("")
 
         if doc.findings:
-            lines.append("### 検出された問題箇所")
+            lines.append("### 検出された読みづらさ候補")
             lines.append("")
-            lines.append("| 行 | 基準 | 種類 | 該当箇所 | 指摘と改善ヒント |")
+            lines.append("| 行 | 軸 | 種類 | 該当箇所 | 指摘と改善ヒント |")
             lines.append("|---:|---|---|---|---|")
             for f in doc.findings[:20]:
                 esc_ex = f.excerpt.replace("|", "\\|").replace("\n", " ")
@@ -112,11 +140,11 @@ def render_markdown_report(corpus: CorpusReport) -> str:
 
 
 def render_leaderboard_markdown(entries: list[LeaderboardEntry]) -> str:
-    cols = ["U1", "U2", "U3", "U4", "J1", "J2", "J3"]
+    cols = _leaderboard_columns(entries)
     lines = [
-        "# 🏆 aislop-eval モデル別リーダーボード",
+        "# 🏆 aislop-eval モデル別 読みやすさリーダーボード",
         "",
-        "> 各基準は **0.00〜2.00点**（高いほど自然でAI臭さがない）。重み付けによって総合順位は変化するため、用途に応じた軸別スコアを参照してください。",
+        "> 各基準は **0.00〜2.00点**（高いほどネイティブにとって読みやすい）。参考平均はコア読みやすさ軸の平均で、U4（出力多様性）は独立した補助診断です。",
         "",
         "| # | モデル | データセット | 件数 | 前提合格 | " + " | ".join(cols) + " | 参考平均 | 平均字数 | 記録日時 |",
         "|---:|---|---|---:|---:|" + "---:|" * len(cols) + "---:|---:|---|",

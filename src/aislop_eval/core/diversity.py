@@ -141,8 +141,8 @@ def evaluate_homogenization(
     if len(docs) < 2:
         score = CriterionScore(
             criterion_id="U4",
-            name="何回出しても似る『金太郎飴感』（複数出力の均質化）",
-            scope="corpus",
+            name="複数出力の多様性・均質化（補助診断）",
+            scope="diagnostic",
             score=2.0,
             grade="good",
             slop_intensity=0.0,
@@ -171,14 +171,14 @@ def evaluate_homogenization(
     genre_flattening = False
     if len(unique_genres) >= 2:
         polite_vals = [
-            float(d.criteria["J3"].metrics.get("polite_ratio", 0.0))
+            float(d.diagnostic_signals["polite_ratio"])
             for d in docs
-            if "J3" in d.criteria
+            if "polite_ratio" in d.diagnostic_signals
         ]
         u2_cvs = [
-            float(d.criteria["U2"].metrics.get("sentence_length_cv", 0.0))
+            float(d.diagnostic_signals["sentence_length_cv"])
             for d in docs
-            if "U2" in d.criteria
+            if "sentence_length_cv" in d.diagnostic_signals
         ]
         if len(polite_vals) >= 2 and max(polite_vals) - min(polite_vals) < 0.12 and min(polite_vals) >= 0.85:
             genre_flattening = True
@@ -222,8 +222,8 @@ def evaluate_homogenization(
 
     criterion = CriterionScore(
         criterion_id="U4",
-        name="何回出しても似る『金太郎飴感』（複数出力の均質化）",
-        scope="corpus",
+        name="複数出力の多様性・均質化（補助診断）",
+        scope="diagnostic",
         score=rubric_score,
         grade=score_to_grade(rubric_score),
         slop_intensity=clamped,
