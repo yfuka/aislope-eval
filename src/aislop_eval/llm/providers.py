@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import os
 import re
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -87,6 +88,7 @@ _OPENROUTER_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._
 
 # Track variables loaded from `.env` so edits/deletions in `.env` can be synced live
 # without clobbering externally exported shell variables (unless explicitly forced).
+_DOTENV_LOCK = threading.RLock()
 _DOTENV_MANAGED_KEYS: dict[str, str] = {}
 _DOTENV_LAST_STATE: tuple[Path, bytes, frozenset[str]] | None = None
 
@@ -371,78 +373,79 @@ def _sync_dotenv(
     """
     global _DOTENV_LAST_STATE
 
-    target = _resolve_dotenv_path(dotenv_path)
-    resolved = target.resolve()
+    with _DOTENV_LOCK:
+        target = _resolve_dotenv_path(dotenv_path)
+        resolved = target.resolve()
 
-    if not target.exists():
+        if not target.exists():
+            removed: list[str] = []
+            for k, prev_val in list(_DOTENV_MANAGED_KEYS.items()):
+                if os.environ.get(k) == prev_val:
+                    os.environ.pop(k, None)
+                    removed.append(k)
+                _DOTENV_MANAGED_KEYS.pop(k, None)
+            _DOTENV_LAST_STATE = None
+            return {
+                "path": str(target),
+                "exists": False,
+                "updated": [],
+                "removed": removed,
+                "shadowed": [],
+            }
+
+        raw_bytes = target.read_bytes()
+        if (
+            not force
+            and not override_shell
+            and _DOTENV_LAST_STATE is not None
+            and _DOTENV_LAST_STATE[0] == resolved
+            and _DOTENV_LAST_STATE[1] == raw_bytes
+            and all(os.environ.get(k) is not None for k in _DOTENV_LAST_STATE[2])
+        ):
+            return {
+                "path": str(target),
+                "exists": True,
+                "updated": [],
+                "removed": [],
+                "shadowed": [],
+            }
+
+        parsed = _parse_dotenv_bytes(raw_bytes)
+        updated: list[str] = []
         removed: list[str] = []
-        for k, prev_val in list(_DOTENV_MANAGED_KEYS.items()):
-            if os.environ.get(k) == prev_val:
-                os.environ.pop(k, None)
-                removed.append(k)
-            _DOTENV_MANAGED_KEYS.pop(k, None)
-        _DOTENV_LAST_STATE = None
-        return {
-            "path": str(target),
-            "exists": False,
-            "updated": [],
-            "removed": removed,
-            "shadowed": [],
-        }
+        shadowed: list[str] = []
 
-    raw_bytes = target.read_bytes()
-    if (
-        not force
-        and not override_shell
-        and _DOTENV_LAST_STATE is not None
-        and _DOTENV_LAST_STATE[0] == resolved
-        and _DOTENV_LAST_STATE[1] == raw_bytes
-        and all(os.environ.get(k) is not None for k in _DOTENV_LAST_STATE[2])
-    ):
+        # Remove keys that were previously loaded from `.env` but deleted/commented out now.
+        for k, prev_val in list(_DOTENV_MANAGED_KEYS.items()):
+            if k not in parsed:
+                if os.environ.get(k) == prev_val:
+                    os.environ.pop(k, None)
+                    removed.append(k)
+                _DOTENV_MANAGED_KEYS.pop(k, None)
+
+        for k, new_val in parsed.items():
+            current = os.environ.get(k)
+            was_managed = k in _DOTENV_MANAGED_KEYS and current == _DOTENV_MANAGED_KEYS[k]
+
+            if current is None or was_managed or override_shell:
+                if current != new_val:
+                    os.environ[k] = new_val
+                    updated.append(k)
+                _DOTENV_MANAGED_KEYS[k] = new_val
+            else:
+                # Externally set shell/process variable takes precedence.
+                _DOTENV_MANAGED_KEYS.pop(k, None)
+                if current != new_val:
+                    shadowed.append(k)
+
+        _DOTENV_LAST_STATE = (resolved, raw_bytes, frozenset(parsed.keys()))
         return {
             "path": str(target),
             "exists": True,
-            "updated": [],
-            "removed": [],
-            "shadowed": [],
+            "updated": updated,
+            "removed": removed,
+            "shadowed": shadowed,
         }
-
-    parsed = _parse_dotenv_bytes(raw_bytes)
-    updated: list[str] = []
-    removed: list[str] = []
-    shadowed: list[str] = []
-
-    # Remove keys that were previously loaded from `.env` but deleted/commented out now.
-    for k, prev_val in list(_DOTENV_MANAGED_KEYS.items()):
-        if k not in parsed:
-            if os.environ.get(k) == prev_val:
-                os.environ.pop(k, None)
-                removed.append(k)
-            _DOTENV_MANAGED_KEYS.pop(k, None)
-
-    for k, new_val in parsed.items():
-        current = os.environ.get(k)
-        was_managed = k in _DOTENV_MANAGED_KEYS and current == _DOTENV_MANAGED_KEYS[k]
-
-        if current is None or was_managed or override_shell:
-            if current != new_val:
-                os.environ[k] = new_val
-                updated.append(k)
-            _DOTENV_MANAGED_KEYS[k] = new_val
-        else:
-            # Externally set shell/process variable takes precedence.
-            _DOTENV_MANAGED_KEYS.pop(k, None)
-            if current != new_val:
-                shadowed.append(k)
-
-    _DOTENV_LAST_STATE = (resolved, raw_bytes, frozenset(parsed.keys()))
-    return {
-        "path": str(target),
-        "exists": True,
-        "updated": updated,
-        "removed": removed,
-        "shadowed": shadowed,
-    }
 
 
 def ensure_dotenv_loaded(dotenv_path: str | Path | None = None) -> None:
@@ -460,12 +463,13 @@ def reload_dotenv(
 
 
 def _describe_env_origin(var_name: str) -> str:
-    current = os.environ.get(var_name)
-    if current is None:
-        return "未設定"
-    if var_name in _DOTENV_MANAGED_KEYS and _DOTENV_MANAGED_KEYS[var_name] == current:
-        return ".env"
-    return "シェル環境変数"
+    with _DOTENV_LOCK:
+        current = os.environ.get(var_name)
+        if current is None:
+            return "未設定"
+        if var_name in _DOTENV_MANAGED_KEYS and _DOTENV_MANAGED_KEYS[var_name] == current:
+            return ".env"
+        return "シェル環境変数"
 
 
 def _resolve_openrouter_fallback_key() -> str | None:

@@ -798,3 +798,276 @@ def test_gui_target_preview_and_scoped_custom_base_url() -> None:
     parsed = parser.parse_args(["run", "-m", "openai/gpt-6.1-terra", "--judge", "openrouter", "-p", "hi"])
     assert parsed.target == ["openai/gpt-6.1-terra"]
     assert parsed.judge == "openrouter"
+
+
+def test_benchmark_parallel_execution_order_and_live_progress(tmp_path: Path) -> None:
+    import threading
+    import time
+
+    from aislop_eval import BenchmarkProgress, EvalTask
+
+    cfg_a = ModelEndpointConfig.from_target_spec("ollama:qwen2.5:7b=ModelA")
+    cfg_b = ModelEndpointConfig.from_target_spec("ollama:gemma3:12b=ModelB")
+    tasks = [
+        EvalTask(task_id="t1", prompt="課題1"),
+        EvalTask(task_id="t2", prompt="課題2"),
+        EvalTask(task_id="t3", prompt="課題3"),
+    ]
+
+    lock = threading.Lock()
+    state = {"active": 0, "max_active": 0}
+    snapshots: list[BenchmarkProgress] = []
+    progress_lines: list[str] = []
+
+    def slow_generator(prompt: str, cfg: ModelEndpointConfig) -> GenerationResult:
+        _, m_name, _, _, m_label = cfg.resolve()
+        with lock:
+            state["active"] += 1
+            state["max_active"] = max(state["max_active"], state["active"])
+        try:
+            time.sleep(0.05)
+            return GenerationResult(
+                text=f"{m_label}による{prompt}への自然な回答です。具体的な手順を短くまとめます。",
+                provider="ollama",
+                model=m_name,
+                label=m_label,
+                latency_ms=50,
+                temperature=None,
+                timestamp_utc="2026-11-28T06:00:00+00:00",
+            )
+        finally:
+            with lock:
+                state["active"] -= 1
+
+    saved_jsonl = tmp_path / "parallel_runs.jsonl"
+    corpus = run_generation_benchmark(
+        [cfg_a, cfg_b],
+        tasks,
+        dataset_name="parallel-test",
+        trials=1,
+        max_workers=4,
+        save_outputs_path=saved_jsonl,
+        progress_callback=progress_lines.append,
+        status_callback=snapshots.append,
+        generator_fn=slow_generator,
+    )
+
+    # Parallel execution actually ran concurrently
+    assert state["max_active"] >= 2
+    assert any(s.in_flight >= 2 and len(s.active_items) >= 2 for s in snapshots)
+
+    # Canonical deterministic ordering is preserved despite parallel completion
+    expected_ids = [
+        "ModelA/t1#t1",
+        "ModelA/t2#t1",
+        "ModelA/t3#t1",
+        "ModelB/t1#t1",
+        "ModelB/t2#t1",
+        "ModelB/t3#t1",
+    ]
+    assert [d.doc_id for d in corpus.documents] == expected_ids
+    jsonl_ids = [
+        json.loads(line)["id"]
+        for line in saved_jsonl.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert jsonl_ids == expected_ids
+
+    # Lifecycle snapshots & per-model progress
+    phases = {s.phase for s in snapshots}
+    assert {"starting", "generating", "completed_item", "aggregating", "done"} <= phases
+    final_snap = snapshots[-1]
+    assert final_snap.phase == "done"
+    assert final_snap.completed == 6
+    assert final_snap.total == 6
+    assert final_snap.failed == 0
+    assert final_snap.progress_ratio == 1.0
+    assert final_snap.per_model_status["ModelA"]["completed"] == 3
+    assert final_snap.per_model_status["ModelB"]["completed"] == 3
+    assert len(progress_lines) >= 6
+
+
+def test_benchmark_sequential_mode_and_cancellation() -> None:
+    import threading
+    import time
+    import pytest
+
+    from aislop_eval import BenchmarkCancelledError, BenchmarkProgress, EvalTask
+
+    cfg = ModelEndpointConfig.from_target_spec("ollama:qwen2.5:7b=SeqModel")
+    tasks = [EvalTask(task_id=f"task_{i}", prompt=f"プロンプト{i}") for i in range(4)]
+
+    # 1. Sequential mode (max_workers=1) never exceeds 1 concurrent worker
+    lock = threading.Lock()
+    state = {"active": 0, "max_active": 0}
+    snaps_seq: list[BenchmarkProgress] = []
+
+    def seq_gen(prompt: str, c: ModelEndpointConfig) -> GenerationResult:
+        _, m_name, _, _, m_label = c.resolve()
+        with lock:
+            state["active"] += 1
+            state["max_active"] = max(state["max_active"], state["active"])
+        try:
+            time.sleep(0.01)
+            return GenerationResult(
+                text="自然な日本語の文章です。",
+                provider="ollama",
+                model=m_name,
+                label=m_label,
+                latency_ms=10,
+                temperature=None,
+                timestamp_utc="2026-11-28T06:00:00+00:00",
+            )
+        finally:
+            with lock:
+                state["active"] -= 1
+
+    corpus_seq = run_generation_benchmark(
+        [cfg],
+        tasks,
+        max_workers=1,
+        status_callback=snaps_seq.append,
+        generator_fn=seq_gen,
+    )
+    assert len(corpus_seq.documents) == 4
+    assert state["max_active"] == 1
+    assert snaps_seq[-1].max_workers == 1
+
+    # 2. Cancellation via cancel_event stops remaining tasks cleanly
+    cancel_ev = threading.Event()
+    calls = {"n": 0}
+    snaps_cancel: list[BenchmarkProgress] = []
+
+    def cancelling_gen(prompt: str, c: ModelEndpointConfig) -> GenerationResult:
+        _, m_name, _, _, m_label = c.resolve()
+        with lock:
+            calls["n"] += 1
+            if calls["n"] >= 1:
+                cancel_ev.set()
+        time.sleep(0.03)
+        return GenerationResult(
+            text="途中キャンセル用テスト文です。",
+            provider="ollama",
+            model=m_name,
+            label=m_label,
+            latency_ms=30,
+            temperature=None,
+            timestamp_utc="2026-11-28T06:00:00+00:00",
+        )
+
+    with pytest.raises(BenchmarkCancelledError):
+        run_generation_benchmark(
+            [cfg],
+            [EvalTask(task_id=f"c_{i}", prompt=f"p{i}") for i in range(8)],
+            max_workers=2,
+            cancel_event=cancel_ev,
+            status_callback=snaps_cancel.append,
+            generator_fn=cancelling_gen,
+        )
+    assert any(s.phase == "cancelled" for s in snaps_cancel)
+    assert calls["n"] < 8
+
+
+def test_parallel_pairwise_judge_multitext_cli_and_ui_trackers() -> None:
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from aislop_eval import BenchmarkProgress
+    from aislop_eval.cli import build_parser
+    from aislop_eval.web.app import (
+        _LiveBenchmarkTracker,
+        _SimpleTaskTracker,
+        _format_elapsed_ja,
+    )
+
+    # 1. Pairwise position-swapped judge runs both passes in parallel (Barrier proves concurrency)
+    barrier = threading.Barrier(2, timeout=2.0)
+
+    def parallel_pairwise_caller(sys_p: str, usr_p: str, cfg: JudgeConfig):
+        barrier.wait()
+        return {"winner": "Sample_1", "reason": "ok"}
+
+    pw = judge_pairwise_position_swapped(
+        "テキストA",
+        "テキストB",
+        JudgeConfig(provider="ollama", model="dummy"),
+        llm_caller=parallel_pairwise_caller,
+        parallel=True,
+    )
+    assert pw["position_bias_detected"] is True
+    assert pw["winner"] == "tie"
+
+    # 2. Multi-text check runs in parallel while preserving exact chunk order & progress callbacks
+    progress_events: list[tuple[int, int, str]] = []
+    multi = "\n---\n".join([f"これはサンプル{i}の自然な日本語です。" for i in range(1, 5)])
+    rep = _evaluate_multi_text(
+        multi,
+        "general",
+        "",
+        "none",
+        "",
+        max_workers=4,
+        progress_callback=lambda done, tot, msg: progress_events.append((done, tot, msg)),
+    )
+    assert [d.doc_id for d in rep.documents] == ["Sample_01", "Sample_02", "Sample_03", "Sample_04"]
+    assert rep.homogenization is not None
+    assert any(done == 4 and tot == 4 for done, tot, _ in progress_events)
+
+    # 3. Thread-safe concurrent SudachiPy tokenization across worker threads
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futs = [
+            pool.submit(
+                evaluate_text,
+                f"リリース前の確認作業を{i}件実施しました。ログを見て原因を切り分けます。",
+                doc_id=f"thr_{i}",
+            )
+            for i in range(12)
+        ]
+        results = [f.result() for f in futs]
+    assert len(results) == 12
+    assert all(r.language == "ja" for r in results)
+
+    # 4. UI trackers & elapsed formatter
+    assert _format_elapsed_ja(4.25) == "4.2秒" or _format_elapsed_ja(4.25) == "4.3秒"
+    assert _format_elapsed_ja(65.0) == "1分05.0秒"
+
+    tracker = _LiveBenchmarkTracker()
+    tracker.start(headline="開始テスト", max_workers=4, total=2, model_labels=["m1"])
+    tracker.on_progress(
+        BenchmarkProgress(
+            phase="completed_item",
+            total=2,
+            completed=1,
+            failed=0,
+            in_flight=1,
+            max_workers=4,
+            elapsed_seconds=1.2,
+            message="完了 (1/2): m1/t1",
+        )
+    )
+    st, logs, cursor = tracker.read_state(0)
+    assert st["status_kind"] == "running"
+    assert len(logs) == 2
+    assert cursor == 2
+    _, logs2, cursor2 = tracker.read_state(cursor)
+    assert logs2 == []
+    assert cursor2 == 2
+    tracker.finish_done("全件完了")
+    st_done, _, _ = tracker.read_state(cursor2)
+    assert st_done["status_kind"] == "done"
+
+    simple = _SimpleTaskTracker()
+    simple.start("開始", total=3, mode_label="並列実行中")
+    simple.update(2, 3, "進行中")
+    simple_st = simple.read_state()
+    assert simple_st["completed"] == 2
+    assert simple_st["total"] == 3
+
+    # 5. CLI --max-workers / -j / --concurrency flags
+    parser = build_parser()
+    p_run = parser.parse_args(["run", "-m", "ollama:qwen2.5:7b", "-p", "hi", "-j", "6"])
+    assert p_run.max_workers == 6
+    p_run_c = parser.parse_args(["run", "-m", "ollama:qwen2.5:7b", "-p", "hi", "--concurrency", "1"])
+    assert p_run_c.max_workers == 1
+    p_chk = parser.parse_args(["check", "-t", "テスト", "--max-workers", "3"])
+    assert p_chk.max_workers == 3

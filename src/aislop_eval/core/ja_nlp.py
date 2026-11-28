@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import statistics
+import threading
 from dataclasses import dataclass, field
 from functools import lru_cache
 
@@ -41,9 +42,24 @@ _PERSONAL_PRONOUNS = frozenset(
 _DEMONSTRATIVE_PRONOUNS = frozenset({"これ", "それ", "あれ", "これら", "それら"})
 
 
+_DICT_LOCK = threading.Lock()
+_THREAD_LOCAL = threading.local()
+
+
 @lru_cache(maxsize=1)
+def _get_dictionary() -> Dictionary:
+    return Dictionary(dict="core")
+
+
 def get_tokenizer():
-    return Dictionary(dict="core").tokenizer()
+    """Return a thread-local SudachiPy tokenizer backed by the shared dictionary."""
+    tok = getattr(_THREAD_LOCAL, "tokenizer", None)
+    if tok is None:
+        with _DICT_LOCK:
+            dictionary = _get_dictionary()
+        tok = dictionary.tokenizer()
+        _THREAD_LOCAL.tokenizer = tok
+    return tok
 
 
 def count_morae(katakana_reading: str) -> int:

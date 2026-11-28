@@ -6,6 +6,9 @@ from typing import Any
 
 from aislop_eval.benchmark import (
     DATASET_CATALOG,
+    DEFAULT_MAX_WORKERS,
+    BenchmarkCancelledError,
+    BenchmarkProgress,
     LeaderboardStore,
     get_dataset_tasks,
     list_datasets_metadata,
@@ -50,9 +53,12 @@ from aislop_eval.reporting import (
 )
 
 __all__ = [
+    "BenchmarkCancelledError",
+    "BenchmarkProgress",
     "CorpusReport",
     "CriterionScore",
     "DATASET_CATALOG",
+    "DEFAULT_MAX_WORKERS",
     "DEFAULT_MODELS",
     "DocumentReport",
     "EvalTask",

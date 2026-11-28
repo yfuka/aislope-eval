@@ -7,10 +7,18 @@ from aislop_eval.benchmark.datasets import (
     load_tasks_from_file,
 )
 from aislop_eval.benchmark.leaderboard import LeaderboardStore
-from aislop_eval.benchmark.runner import run_generation_benchmark
+from aislop_eval.benchmark.runner import (
+    DEFAULT_MAX_WORKERS,
+    BenchmarkCancelledError,
+    BenchmarkProgress,
+    run_generation_benchmark,
+)
 
 __all__ = [
+    "BenchmarkCancelledError",
+    "BenchmarkProgress",
     "DATASET_CATALOG",
+    "DEFAULT_MAX_WORKERS",
     "LeaderboardStore",
     "get_dataset_tasks",
     "list_datasets_metadata",

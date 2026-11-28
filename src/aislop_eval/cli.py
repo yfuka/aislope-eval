@@ -5,10 +5,20 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from rich.console import Console
+from rich.progress import (
+    BarColumn,
+    MofNCompleteColumn,
+    Progress,
+    SpinnerColumn,
+    TextColumn,
+    TimeElapsedColumn,
+)
 
 from aislop_eval.benchmark.datasets import (
     DATASET_CATALOG,
@@ -21,7 +31,12 @@ from aislop_eval.benchmark.leaderboard import (
     LeaderboardStore,
     sort_leaderboard,
 )
-from aislop_eval.benchmark.runner import run_generation_benchmark
+from aislop_eval.benchmark.runner import (
+    DEFAULT_MAX_WORKERS,
+    BenchmarkCancelledError,
+    BenchmarkProgress,
+    run_generation_benchmark,
+)
 from aislop_eval.core.diversity import evaluate_homogenization
 from aislop_eval.core.evaluator import evaluate_document
 from aislop_eval.core.models import CorpusReport, DocumentReport, EvalTask, Genre, Language
@@ -126,19 +141,27 @@ def evaluate_batch_records(
     min_chars: int | None = None,
     max_chars: int | None = None,
     judge_config: JudgeConfig | None = None,
+    max_workers: int = DEFAULT_MAX_WORKERS,
+    progress_callback: Callable[[int, int, str], None] | None = None,
 ) -> CorpusReport:
-    docs: list[DocumentReport] = []
-    raw_texts: list[str] = []
+    if max_workers < 1:
+        raise ValueError("--max-workers は 1 以上を指定してください。")
 
-    for rec in records:
+    total = len(records)
+    effective_workers = min(int(max_workers), max(total, 1))
+    cb_lock = threading.Lock()
+    done_counter = {"n": 0}
+
+    def _eval_one(idx: int, rec: dict[str, Any]) -> tuple[int, DocumentReport, str]:
         txt = str(rec["text"])
+        rec_id = str(rec["id"])
         rec_genre: Genre = rec.get("genre") or genre
         rec_aud = str(rec.get("audience") or audience)
         rec_prompt = str(rec.get("prompt") or task_prompt)
 
         doc_rep = evaluate_document(
             txt,
-            doc_id=str(rec["id"]),
+            doc_id=rec_id,
             language=language,
             genre=rec_genre,
             audience=rec_aud,
@@ -152,8 +175,26 @@ def evaluate_batch_records(
                 judge_config,
                 task_prompt=rec_prompt,
             )
-        docs.append(doc_rep)
-        raw_texts.append(txt)
+        if progress_callback is not None:
+            with cb_lock:
+                done_counter["n"] += 1
+                progress_callback(done_counter["n"], total, f"完了: {rec_id}")
+        return idx, doc_rep, txt
+
+    ordered: list[tuple[DocumentReport, str] | None] = [None] * total
+    if effective_workers > 1 and total > 1:
+        with ThreadPoolExecutor(max_workers=effective_workers, thread_name_prefix="aislop-eval") as pool:
+            futs = [pool.submit(_eval_one, i, rec) for i, rec in enumerate(records)]
+            for fut in as_completed(futs):
+                idx, doc_rep, txt = fut.result()
+                ordered[idx] = (doc_rep, txt)
+    else:
+        for i, rec in enumerate(records):
+            idx, doc_rep, txt = _eval_one(i, rec)
+            ordered[idx] = (doc_rep, txt)
+
+    docs = [item[0] for item in ordered if item is not None]
+    raw_texts = [item[1] for item in ordered if item is not None]
 
     homogenization = None
     corpus_metrics: dict[str, Any] = {}
@@ -229,6 +270,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_check.add_argument("--min-chars", type=int, default=None, help="前提条件の最小文字数")
     p_check.add_argument("--max-chars", type=int, default=None, help="前提条件の最大文字数")
     p_check.add_argument("--fail-under", type=float, default=None, help="基準スコア下限（CI用）")
+    p_check.add_argument(
+        "-j",
+        "--max-workers",
+        "--concurrency",
+        dest="max_workers",
+        type=int,
+        default=DEFAULT_MAX_WORKERS,
+        help=f"複数文書評価・LLM採点の並列実行数（既定: {DEFAULT_MAX_WORKERS}、1で直列）",
+    )
     _add_context_args(p_check)
     _add_judge_and_output_args(p_check)
 
@@ -255,6 +305,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--prompts", default=None, help="自作タスク定義 .jsonl / .json パス")
     p_run.add_argument("-p", "--prompt", default=None, help="単発で生成・評価するプロンプト文字列")
     p_run.add_argument("-n", "--trials", type=int, default=1, help="1課題あたりの反復生成回数")
+    p_run.add_argument(
+        "-j",
+        "--max-workers",
+        "--concurrency",
+        dest="max_workers",
+        type=int,
+        default=DEFAULT_MAX_WORKERS,
+        help=f"API生成・評価の並列実行数（既定: {DEFAULT_MAX_WORKERS}、1で直列。Ollamaは1〜2推奨）",
+    )
     p_run.add_argument("--temperature", type=float, default=None, help="生成時のTemperature（未指定でモデル既定値）")
     p_run.add_argument("--top-p", type=float, default=None, help="生成時のTop-P（未指定でモデル既定値）")
     p_run.add_argument("--top-k", type=int, default=None, help="生成時のTop-K（未指定でモデル既定値）")
@@ -383,16 +442,53 @@ def run_cli(argv: list[str] | None = None) -> int:
             lang: Language | None = None if args.lang == "auto" else args.lang
             j_cfg = _build_judge_cfg(args)
             records = _load_inputs(args.targets, args.text, text_field=args.text_field)
-            corpus = evaluate_batch_records(
-                records,
-                language=lang,
-                genre=args.genre,
-                audience=args.audience,
-                task_prompt=args.prompt,
-                min_chars=args.min_chars,
-                max_chars=args.max_chars,
-                judge_config=j_cfg,
-            )
+            if args.format == "terminal" and (len(records) >= 2 or j_cfg is not None):
+                err_con = Console(stderr=True)
+                with Progress(
+                    SpinnerColumn(),
+                    TextColumn("[progress.description]{task.description}"),
+                    BarColumn(),
+                    MofNCompleteColumn(),
+                    TimeElapsedColumn(),
+                    console=err_con,
+                ) as progress:
+                    mode_lbl = (
+                        f"並列{min(args.max_workers, len(records))}"
+                        if args.max_workers > 1 and len(records) > 1
+                        else "直列"
+                    )
+                    ptask = progress.add_task(
+                        f"評価中 ({mode_lbl})...",
+                        total=len(records),
+                    )
+                    corpus = evaluate_batch_records(
+                        records,
+                        language=lang,
+                        genre=args.genre,
+                        audience=args.audience,
+                        task_prompt=args.prompt,
+                        min_chars=args.min_chars,
+                        max_chars=args.max_chars,
+                        judge_config=j_cfg,
+                        max_workers=args.max_workers,
+                        progress_callback=lambda done, _tot, msg: progress.update(
+                            ptask,
+                            completed=done,
+                            description=f"評価中 ({mode_lbl}) — {msg}",
+                        ),
+                    )
+            else:
+                corpus = evaluate_batch_records(
+                    records,
+                    language=lang,
+                    genre=args.genre,
+                    audience=args.audience,
+                    task_prompt=args.prompt,
+                    min_chars=args.min_chars,
+                    max_chars=args.max_chars,
+                    judge_config=j_cfg,
+                    max_workers=args.max_workers,
+                )
             _write_or_print(corpus, args.format, args.output)
 
             if args.fail_under is not None:
@@ -450,23 +546,62 @@ def run_cli(argv: list[str] | None = None) -> int:
                 for spec in args.target
             ]
             j_cfg = _build_judge_cfg(args)
-            err_con = Console(stderr=True)
-            corpus = run_generation_benchmark(
-                target_cfgs,
-                tasks,
-                dataset_name=ds_name,
-                trials=args.trials,
-                judge_config=j_cfg,
-                save_outputs_path=args.save_outputs,
-                record_leaderboard=not args.no_leaderboard,
-                leaderboard_path=args.leaderboard_file,
-                notes=args.notes,
-                progress_callback=(
-                    (lambda msg: err_con.print(f"[dim]{msg}[/dim]"))
-                    if args.format == "terminal"
-                    else None
-                ),
-            )
+            if args.format == "terminal":
+                err_con = Console(stderr=True)
+                total_jobs = len(target_cfgs) * len(tasks) * max(args.trials, 1)
+                with Progress(
+                    SpinnerColumn(),
+                    TextColumn("[progress.description]{task.description}"),
+                    BarColumn(),
+                    MofNCompleteColumn(),
+                    TimeElapsedColumn(),
+                    console=err_con,
+                ) as progress:
+                    ptask = progress.add_task("準備中...", total=total_jobs)
+
+                    def _on_status(snap: BenchmarkProgress) -> None:
+                        mode_tag = f"並列{snap.max_workers}" if snap.max_workers > 1 else "直列"
+                        if snap.phase == "done":
+                            desc = f"[green]完了 ({mode_tag})[/green]"
+                        elif snap.phase == "aggregating":
+                            desc = f"集計・保存中 ({mode_tag})..."
+                        else:
+                            active_txt = f"実行中 {snap.in_flight}件"
+                            detail = snap.message or snap.current_doc_id
+                            desc = f"[{mode_tag} | {active_txt}] {detail}"
+                        progress.update(
+                            ptask,
+                            total=snap.total,
+                            completed=snap.completed,
+                            description=desc,
+                        )
+
+                    corpus = run_generation_benchmark(
+                        target_cfgs,
+                        tasks,
+                        dataset_name=ds_name,
+                        trials=args.trials,
+                        judge_config=j_cfg,
+                        save_outputs_path=args.save_outputs,
+                        record_leaderboard=not args.no_leaderboard,
+                        leaderboard_path=args.leaderboard_file,
+                        notes=args.notes,
+                        max_workers=args.max_workers,
+                        status_callback=_on_status,
+                    )
+            else:
+                corpus = run_generation_benchmark(
+                    target_cfgs,
+                    tasks,
+                    dataset_name=ds_name,
+                    trials=args.trials,
+                    judge_config=j_cfg,
+                    save_outputs_path=args.save_outputs,
+                    record_leaderboard=not args.no_leaderboard,
+                    leaderboard_path=args.leaderboard_file,
+                    notes=args.notes,
+                    max_workers=args.max_workers,
+                )
             _write_or_print(corpus, args.format, args.output)
             return 0
 
@@ -476,25 +611,57 @@ def run_cli(argv: list[str] | None = None) -> int:
             rec_a = _load_inputs([args.file_a], None)[0]
             rec_b = _load_inputs([args.file_b], None)[0]
 
-            corpus = evaluate_batch_records(
-                [rec_a, rec_b],
-                language=lang,
-                genre=args.genre,
-                audience=args.audience,
-                task_prompt=args.prompt,
-                judge_config=j_cfg,
-            )
-            pw_info: dict[str, Any] = {"doc_a": rec_a["id"], "doc_b": rec_b["id"]}
-            if j_cfg is not None:
-                pw_info["llm_pairwise"] = judge_pairwise_position_swapped(
-                    str(rec_a["text"]),
-                    str(rec_b["text"]),
-                    j_cfg,
+            def _do_compare() -> CorpusReport:
+                if j_cfg is None:
+                    cmp_corpus = evaluate_batch_records(
+                        [rec_a, rec_b],
+                        language=lang,
+                        genre=args.genre,
+                        audience=args.audience,
+                        task_prompt=args.prompt,
+                        judge_config=None,
+                    )
+                    cmp_corpus.pairwise_comparison = {"doc_a": rec_a["id"], "doc_b": rec_b["id"]}
+                    return cmp_corpus
+
+                # Run local evaluation + parallel LLM judging (A, B, pairwise A/B & B/A)
+                base_corpus = evaluate_batch_records(
+                    [rec_a, rec_b],
+                    language=lang,
                     genre=args.genre,
                     audience=args.audience,
                     task_prompt=args.prompt,
+                    judge_config=None,
                 )
-            corpus.pairwise_comparison = pw_info
+                doc_a, doc_b = base_corpus.documents[0], base_corpus.documents[1]
+                txt_a, txt_b = str(rec_a["text"]), str(rec_b["text"])
+                with ThreadPoolExecutor(max_workers=3, thread_name_prefix="aislop-cmp") as pool:
+                    fa = pool.submit(apply_llm_judge_to_document, txt_a, doc_a, j_cfg, args.prompt)
+                    fb = pool.submit(apply_llm_judge_to_document, txt_b, doc_b, j_cfg, args.prompt)
+                    fpw = pool.submit(
+                        judge_pairwise_position_swapped,
+                        txt_a,
+                        txt_b,
+                        j_cfg,
+                        genre=args.genre,
+                        audience=args.audience,
+                        task_prompt=args.prompt,
+                        parallel=True,
+                    )
+                    base_corpus.documents = [fa.result(), fb.result()]
+                    pw_res = fpw.result()
+                base_corpus.pairwise_comparison = {
+                    "doc_a": rec_a["id"],
+                    "doc_b": rec_b["id"],
+                    "llm_pairwise": pw_res,
+                }
+                return base_corpus
+
+            if args.format == "terminal" and j_cfg is not None:
+                with Console(stderr=True).status("LLM個別採点・順序入替ペア判定を並列実行中..."):
+                    corpus = _do_compare()
+            else:
+                corpus = _do_compare()
             _write_or_print(corpus, args.format, args.output)
             return 0
 
@@ -566,6 +733,9 @@ def run_cli(argv: list[str] | None = None) -> int:
             )
             return 0
 
+    except BenchmarkCancelledError as exc:
+        Console(stderr=True).print(f"[yellow]中断:[/yellow] {exc}")
+        return 130
     except Exception as exc:
         Console(stderr=True).print(f"[bold red]エラー:[/bold red] {exc}")
         return 2

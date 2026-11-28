@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 import re
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 
 from aislop_eval.core.models import DocumentReport, SpanFinding, score_to_grade
 from aislop_eval.llm.providers import (
@@ -190,6 +191,8 @@ def judge_pairwise_position_swapped(
     audience: str = "",
     task_prompt: str = "",
     llm_caller=call_llm_json,
+    parallel: bool = True,
+    progress_callback: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     def _build_prompt(s1: str, s2: str) -> str:
         return (
@@ -201,11 +204,28 @@ def judge_pairwise_position_swapped(
             f"=== Sample_1 ===\n{s1}\n\n=== Sample_2 ===\n{s2}"
         )
 
-    res_ab = llm_caller(_PAIRWISE_SYSTEM_PROMPT, _build_prompt(text_a, text_b), config)
+    prompt_ab = _build_prompt(text_a, text_b)
+    prompt_ba = _build_prompt(text_b, text_a)
+
+    if parallel:
+        if progress_callback:
+            progress_callback("LLMペア判定 (A,B) / (B,A) を並列実行中...")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fut_ab = pool.submit(llm_caller, _PAIRWISE_SYSTEM_PROMPT, prompt_ab, config)
+            fut_ba = pool.submit(llm_caller, _PAIRWISE_SYSTEM_PROMPT, prompt_ba, config)
+            res_ab = fut_ab.result()
+            res_ba = fut_ba.result()
+    else:
+        if progress_callback:
+            progress_callback("LLMペア判定 (A,B) 実行中...")
+        res_ab = llm_caller(_PAIRWISE_SYSTEM_PROMPT, prompt_ab, config)
+        if progress_callback:
+            progress_callback("LLMペア判定 (B,A) 実行中...")
+        res_ba = llm_caller(_PAIRWISE_SYSTEM_PROMPT, prompt_ba, config)
+
     w1_raw = str(res_ab.get("winner", "tie"))
     w1 = "A" if w1_raw == "Sample_1" else ("B" if w1_raw == "Sample_2" else "tie")
 
-    res_ba = llm_caller(_PAIRWISE_SYSTEM_PROMPT, _build_prompt(text_b, text_a), config)
     w2_raw = str(res_ba.get("winner", "tie"))
     w2 = "B" if w2_raw == "Sample_1" else ("A" if w2_raw == "Sample_2" else "tie")
 

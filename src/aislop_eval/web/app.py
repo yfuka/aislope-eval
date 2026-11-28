@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
 import json
 from pathlib import Path
-from typing import Any
+import threading
+import time
+from typing import Any, Callable, Literal
 
 from nicegui import app, ui
 
@@ -19,7 +23,12 @@ from aislop_eval.benchmark.leaderboard import (
     LeaderboardStore,
     sort_leaderboard,
 )
-from aislop_eval.benchmark.runner import run_generation_benchmark
+from aislop_eval.benchmark.runner import (
+    DEFAULT_MAX_WORKERS,
+    BenchmarkCancelledError,
+    BenchmarkProgress,
+    run_generation_benchmark,
+)
 from aislop_eval.core.diversity import evaluate_homogenization
 from aislop_eval.core.evaluator import evaluate_document
 from aislop_eval.core.models import CorpusReport, DocumentReport, EvalTask, Genre
@@ -353,6 +362,218 @@ def _default_selected_cloud_specs() -> list[str]:
     return [f"gemini:{DEFAULT_MODELS['gemini']}"]
 
 
+_STAGE_LABEL_JA: dict[str, tuple[str, str]] = {
+    "generating": ("API生成中", "blue"),
+    "evaluating": ("ローカル解析中", "teal"),
+    "judging": ("LLM採点中", "purple"),
+}
+
+
+def _format_elapsed_ja(seconds: float) -> str:
+    secs = max(0.0, float(seconds))
+    if secs < 60.0:
+        return f"{secs:.1f}秒"
+    mins, rem = divmod(secs, 60.0)
+    return f"{int(mins)}分{rem:04.1f}秒"
+
+
+class _LiveBenchmarkTracker:
+    """Thread-safe bridge carrying BenchmarkProgress snapshots from worker threads to NiceGUI."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.status_kind: Literal["idle", "running", "done", "cancelled", "error"] = "idle"
+        self.started_monotonic: float = 0.0
+        self.finished_elapsed: float | None = None
+        self.max_workers: int = DEFAULT_MAX_WORKERS
+        self.total: int = 0
+        self.headline: str = ""
+        self.error_message: str = ""
+        self.latest_progress: BenchmarkProgress | None = None
+        self._logs: list[str] = []
+        self._version: int = 0
+
+    def start(
+        self,
+        *,
+        headline: str,
+        max_workers: int,
+        total: int,
+        model_labels: list[str],
+    ) -> None:
+        with self._lock:
+            self.status_kind = "running"
+            self.started_monotonic = time.perf_counter()
+            self.finished_elapsed = None
+            self.max_workers = max(1, min(int(max_workers), max(total, 1)))
+            self.total = total
+            self.headline = headline
+            self.error_message = ""
+            self._logs = []
+            per_model = {
+                lbl: {
+                    "total": 0,
+                    "completed": 0,
+                    "failed": 0,
+                    "running": 0,
+                    "generating": 0,
+                    "evaluating": 0,
+                    "judging": 0,
+                    "avg_latency_ms": 0,
+                }
+                for lbl in model_labels
+            }
+            self.latest_progress = BenchmarkProgress(
+                phase="starting",
+                total=total,
+                completed=0,
+                failed=0,
+                in_flight=0,
+                max_workers=self.max_workers,
+                elapsed_seconds=0.0,
+                message=headline,
+                per_model_status=per_model,
+                active_items=(),
+            )
+            self._append_log_locked(headline)
+            self._version += 1
+
+    def _append_log_locked(self, msg: str) -> None:
+        if not msg:
+            return
+        stamp = datetime.now().strftime("%H:%M:%S")
+        self._logs.append(f"[{stamp}] {msg}")
+        if len(self._logs) > 300:
+            self._logs = self._logs[-300:]
+
+    def on_progress(self, snap: BenchmarkProgress) -> None:
+        with self._lock:
+            self.latest_progress = snap
+            self.max_workers = snap.max_workers
+            self.total = snap.total
+            if snap.phase in (
+                "starting",
+                "generating",
+                "judging",
+                "completed_item",
+                "failed_item",
+                "aggregating",
+                "cancelled",
+                "done",
+            ):
+                self._append_log_locked(snap.message)
+            self._version += 1
+
+    def mark_cancelling(self) -> None:
+        with self._lock:
+            self.headline = "中断リクエストを送信しました（実行中タスクの終了を待機中...）"
+            self._append_log_locked("中断リクエストを送信しました")
+            self._version += 1
+
+    def finish_done(self, headline: str) -> None:
+        with self._lock:
+            self.status_kind = "done"
+            self.finished_elapsed = max(0.0, time.perf_counter() - self.started_monotonic)
+            self.headline = headline
+            self._version += 1
+
+    def finish_cancelled(self, headline: str) -> None:
+        with self._lock:
+            self.status_kind = "cancelled"
+            self.finished_elapsed = max(0.0, time.perf_counter() - self.started_monotonic)
+            self.headline = headline
+            self._version += 1
+
+    def finish_error(self, err_msg: str) -> None:
+        with self._lock:
+            self.status_kind = "error"
+            self.finished_elapsed = max(0.0, time.perf_counter() - self.started_monotonic)
+            self.error_message = err_msg
+            self.headline = f"エラー: {err_msg}"
+            self._append_log_locked(f"エラー: {err_msg}")
+            self._version += 1
+
+    def read_state(self, log_cursor: int) -> tuple[dict[str, Any], list[str], int]:
+        with self._lock:
+            elapsed = (
+                self.finished_elapsed
+                if self.finished_elapsed is not None
+                else max(0.0, time.perf_counter() - self.started_monotonic)
+            )
+            new_logs = self._logs[log_cursor:] if log_cursor < len(self._logs) else []
+            next_cursor = len(self._logs)
+            state = {
+                "status_kind": self.status_kind,
+                "elapsed": elapsed,
+                "max_workers": self.max_workers,
+                "total": self.total,
+                "headline": self.headline,
+                "error_message": self.error_message,
+                "progress": self.latest_progress,
+                "version": self._version,
+            }
+            return state, new_logs, next_cursor
+
+
+class _SimpleTaskTracker:
+    """Thread-safe live status tracker for Tab 1 (Check) and Tab 2 (A/B Compare)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.status_kind: Literal["idle", "running", "done", "error"] = "idle"
+        self.started_monotonic: float = 0.0
+        self.finished_elapsed: float | None = None
+        self.completed: int = 0
+        self.total: int = 1
+        self.message: str = ""
+        self.mode_label: str = ""
+
+    def start(self, message: str, *, total: int = 1, mode_label: str = "") -> None:
+        with self._lock:
+            self.status_kind = "running"
+            self.started_monotonic = time.perf_counter()
+            self.finished_elapsed = None
+            self.completed = 0
+            self.total = max(1, int(total))
+            self.message = message
+            self.mode_label = mode_label
+
+    def update(self, completed: int, total: int, message: str) -> None:
+        with self._lock:
+            self.completed = max(0, int(completed))
+            self.total = max(1, int(total))
+            self.message = message
+
+    def finish_done(self, message: str) -> None:
+        with self._lock:
+            self.status_kind = "done"
+            self.finished_elapsed = max(0.0, time.perf_counter() - self.started_monotonic)
+            self.completed = self.total
+            self.message = message
+
+    def finish_error(self, message: str) -> None:
+        with self._lock:
+            self.status_kind = "error"
+            self.finished_elapsed = max(0.0, time.perf_counter() - self.started_monotonic)
+            self.message = message
+
+    def read_state(self) -> dict[str, Any]:
+        with self._lock:
+            elapsed = (
+                self.finished_elapsed
+                if self.finished_elapsed is not None
+                else max(0.0, time.perf_counter() - self.started_monotonic)
+            )
+            return {
+                "status_kind": self.status_kind,
+                "elapsed": elapsed,
+                "completed": self.completed,
+                "total": self.total,
+                "message": self.message,
+                "mode_label": self.mode_label,
+            }
+
+
 def _evaluate_multi_text(
     raw_input: str,
     genre: Genre,
@@ -360,6 +581,9 @@ def _evaluate_multi_text(
     judge_prov: str,
     judge_model: str,
     judge_config: JudgeConfig | None = None,
+    *,
+    max_workers: int = DEFAULT_MAX_WORKERS,
+    progress_callback: Callable[[int, int, str], None] | None = None,
 ) -> CorpusReport:
     chunks = [c.strip() for c in raw_input.split("\n---\n") if c.strip()]
     if not chunks:
@@ -373,23 +597,126 @@ def _evaluate_multi_text(
             else None
         )
     )
-    docs: list[DocumentReport] = []
-    for i, ch in enumerate(chunks, start=1):
+    total = len(chunks)
+    effective_workers = min(max(1, int(max_workers)), max(total, 1))
+    cb_lock = threading.Lock()
+    done_counter = {"n": 0}
+
+    def _eval_chunk(idx: int, ch: str) -> tuple[int, DocumentReport]:
+        doc_id = f"Sample_{idx + 1:02d}"
         rep = evaluate_document(
             ch,
-            doc_id=f"Sample_{i:02d}",
+            doc_id=doc_id,
             genre=genre,
             audience=audience,
         )
         if j_cfg is not None:
+            if progress_callback is not None:
+                with cb_lock:
+                    progress_callback(done_counter["n"], total, f"LLM採点中: {doc_id}")
             rep = apply_llm_judge_to_document(ch, rep, j_cfg)
-        docs.append(rep)
+        if progress_callback is not None:
+            with cb_lock:
+                done_counter["n"] += 1
+                progress_callback(
+                    done_counter["n"],
+                    total,
+                    f"完了 ({done_counter['n']}/{total}): {doc_id}",
+                )
+        return idx, rep
+
+    ordered_docs: list[DocumentReport | None] = [None] * total
+    if effective_workers > 1 and total > 1:
+        with ThreadPoolExecutor(max_workers=effective_workers, thread_name_prefix="aislop-check") as pool:
+            futs = [pool.submit(_eval_chunk, i, ch) for i, ch in enumerate(chunks)]
+            for fut in as_completed(futs):
+                idx, rep = fut.result()
+                ordered_docs[idx] = rep
+    else:
+        for i, ch in enumerate(chunks):
+            idx, rep = _eval_chunk(i, ch)
+            ordered_docs[idx] = rep
+
+    docs = [d for d in ordered_docs if d is not None]
 
     homog = None
     c_metrics: dict[str, Any] = {}
     if len(docs) >= 2:
+        if progress_callback is not None:
+            progress_callback(total, total, "複数出力の金太郎飴感 (U4) を集計中...")
         homog, c_metrics = evaluate_homogenization(docs, chunks)
     return CorpusReport(documents=docs, homogenization=homog, corpus_metrics=c_metrics)
+
+
+def _run_compare_evaluation(
+    text_a: str,
+    text_b: str,
+    genre: Genre,
+    audience: str,
+    judge_config: JudgeConfig | None,
+    *,
+    progress_callback: Callable[[int, int, str], None] | None = None,
+) -> tuple[DocumentReport, DocumentReport, dict[str, Any] | None]:
+    total_steps = 4 if judge_config is not None else 2
+    if progress_callback:
+        progress_callback(0, total_steps, "Text_A / Text_B のローカル解析を実行中...")
+
+    ra = evaluate_document(text_a, doc_id="Text_A", genre=genre, audience=audience)
+    rb = evaluate_document(text_b, doc_id="Text_B", genre=genre, audience=audience)
+    if judge_config is None:
+        if progress_callback:
+            progress_callback(2, 2, "ローカル比較が完了しました")
+        return ra, rb, None
+
+    cb_lock = threading.Lock()
+    done_counter = {"n": 1}
+    if progress_callback:
+        progress_callback(
+            1,
+            total_steps,
+            "LLM個別採点 (A・B) と順序入替ペア判定 (A,B)/(B,A) を並列実行中...",
+        )
+
+    def _judge_a() -> DocumentReport:
+        res = apply_llm_judge_to_document(text_a, ra, judge_config)
+        if progress_callback:
+            with cb_lock:
+                done_counter["n"] += 1
+                progress_callback(done_counter["n"], total_steps, "Text_A のLLM採点が完了")
+        return res
+
+    def _judge_b() -> DocumentReport:
+        res = apply_llm_judge_to_document(text_b, rb, judge_config)
+        if progress_callback:
+            with cb_lock:
+                done_counter["n"] += 1
+                progress_callback(done_counter["n"], total_steps, "Text_B のLLM採点が完了")
+        return res
+
+    def _judge_pw() -> dict[str, Any]:
+        res = judge_pairwise_position_swapped(
+            text_a,
+            text_b,
+            judge_config,
+            genre=genre,
+            audience=audience,
+            parallel=True,
+        )
+        if progress_callback:
+            with cb_lock:
+                done_counter["n"] += 1
+                progress_callback(done_counter["n"], total_steps, "順序入替ペア判定 (A,B)/(B,A) が完了")
+        return res
+
+    with ThreadPoolExecutor(max_workers=3, thread_name_prefix="aislop-cmp") as pool:
+        fa = pool.submit(_judge_a)
+        fb = pool.submit(_judge_b)
+        fpw = pool.submit(_judge_pw)
+        ra = fa.result()
+        rb = fb.result()
+        pw = fpw.result()
+
+    return ra, rb, pw
 
 
 def _create_inference_params_panel(
@@ -792,14 +1119,89 @@ def create_web_app(leaderboard_path: str | Path = DEFAULT_LEADERBOARD_PATH) -> N
                 c_judge_ctrl = _create_judge_selector("オプションLLM採点")
 
                 last_check_corpus: dict[str, CorpusReport | None] = {"val": None}
+                check_tracker = _SimpleTaskTracker()
+                check_run_guard = {"active": False}
+
+                with ui.row().classes("gap-3 my-2 items-center"):
+                    check_run_btn = ui.button("評価を実行", color="primary")
+                    check_dl_btn = ui.button("MarkdownレポートをDL").props("outline")
+
+                check_status_card = ui.card().classes(
+                    "w-full p-3 bg-indigo-50/60 border border-indigo-200 shadow-none"
+                )
+                check_status_card.set_visibility(False)
+                with check_status_card:
+                    with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
+                        with ui.row().classes("items-center gap-2"):
+                            check_spinner = ui.spinner("dots", size="sm", color="primary")
+                            check_badge = ui.badge("待機中", color="indigo")
+                            check_msg_lbl = ui.label("").classes("text-sm font-medium text-slate-800")
+                        check_time_lbl = ui.label("").classes("text-xs font-mono text-slate-600")
+                    check_progress_bar = ui.linear_progress(value=0.0, show_value=False, color="primary").classes(
+                        "w-full mt-1"
+                    )
+
+                def _sync_check_status() -> None:
+                    st = check_tracker.read_state()
+                    kind = st["status_kind"]
+                    elapsed_txt = _format_elapsed_ja(st["elapsed"])
+                    ratio = st["completed"] / max(st["total"], 1)
+                    check_progress_bar.value = round(min(1.0, max(0.0, ratio)), 3)
+                    check_msg_lbl.text = st["message"]
+                    check_time_lbl.text = f"進捗 {st['completed']}/{st['total']} ｜ 経過 {elapsed_txt}"
+                    if kind == "running":
+                        check_spinner.set_visibility(True)
+                        check_badge.text = st["mode_label"] or "実行中"
+                        check_badge.set_background_color("indigo")
+                        check_progress_bar.props("color=primary")
+                    elif kind == "done":
+                        check_spinner.set_visibility(False)
+                        check_badge.text = "完了"
+                        check_badge.set_background_color("green")
+                        check_progress_bar.value = 1.0
+                        check_progress_bar.props("color=green")
+                    elif kind == "error":
+                        check_spinner.set_visibility(False)
+                        check_badge.text = "エラー"
+                        check_badge.set_background_color("red")
+                        check_progress_bar.props("color=red")
+
+                check_timer = ui.timer(0.25, _sync_check_status, active=False)
                 check_results_box = ui.column().classes("w-full gap-4 mt-3")
 
                 async def on_run_check() -> None:
+                    if check_run_guard["active"]:
+                        ui.notify("現在テキスト診断を実行中です", type="info")
+                        return
                     if not check_input.value.strip():
                         ui.notify("テキストを入力してください", type="warning")
                         return
                     try:
                         j_cfg = c_judge_ctrl["get_config"]()
+                    except Exception as exc:
+                        ui.notify(f"パラメータ設定エラー: {exc}", type="negative")
+                        return
+
+                    chunks_preview = [c.strip() for c in check_input.value.split("\n---\n") if c.strip()] or [
+                        check_input.value.strip()
+                    ]
+                    n_chunks = len(chunks_preview)
+                    eff_workers = min(DEFAULT_MAX_WORKERS, max(n_chunks, 1))
+                    mode_lbl = f"並列実行中 ({eff_workers}並列)" if eff_workers > 1 else "実行中"
+                    init_msg = (
+                        f"{n_chunks}件のテキストを解析・LLM採点中..."
+                        if j_cfg is not None
+                        else f"{n_chunks}件のテキストをローカル解析中..."
+                    )
+
+                    check_run_guard["active"] = True
+                    check_run_btn.disable()
+                    check_run_btn.props(add="loading")
+                    check_status_card.set_visibility(True)
+                    check_tracker.start(init_msg, total=n_chunks, mode_label=mode_lbl)
+                    _sync_check_status()
+                    check_timer.activate()
+                    try:
                         corpus = await asyncio.to_thread(
                             _evaluate_multi_text,
                             check_input.value,
@@ -808,12 +1210,22 @@ def create_web_app(leaderboard_path: str | Path = DEFAULT_LEADERBOARD_PATH) -> N
                             c_judge_ctrl["provider_select"].value,
                             "",
                             j_cfg,
+                            max_workers=DEFAULT_MAX_WORKERS,
+                            progress_callback=check_tracker.update,
                         )
                         last_check_corpus["val"] = corpus
                         _render_corpus_cards(check_results_box, corpus)
+                        check_tracker.finish_done(f"{len(corpus.documents)}件の診断が完了しました")
                         ui.notify("評価が完了しました", type="positive")
                     except Exception as exc:
+                        check_tracker.finish_error(f"エラー: {exc}")
                         ui.notify(f"エラー: {exc}", type="negative")
+                    finally:
+                        check_timer.deactivate()
+                        _sync_check_status()
+                        check_run_btn.props(remove="loading")
+                        check_run_btn.enable()
+                        check_run_guard["active"] = False
 
                 def on_download_md() -> None:
                     if not last_check_corpus["val"]:
@@ -822,9 +1234,8 @@ def create_web_app(leaderboard_path: str | Path = DEFAULT_LEADERBOARD_PATH) -> N
                     md = render_markdown_report(last_check_corpus["val"])
                     ui.download(md.encode("utf-8"), "aislop_eval_report.md")
 
-                with ui.row().classes("gap-3 my-2"):
-                    ui.button("評価を実行", on_click=on_run_check, color="primary")
-                    ui.button("MarkdownレポートをDL", on_click=on_download_md).props("outline")
+                check_run_btn.on_click(on_run_check)
+                check_dl_btn.on_click(on_download_md)
 
             # ==============================================================
             # Tab 2: Pairwise A/B Compare
@@ -843,25 +1254,97 @@ def create_web_app(leaderboard_path: str | Path = DEFAULT_LEADERBOARD_PATH) -> N
 
                 cmp_judge_ctrl = _create_judge_selector("順序入替LLMペア判定")
 
+                cmp_tracker = _SimpleTaskTracker()
+                cmp_run_guard = {"active": False}
+
+                with ui.row().classes("gap-3 my-2 items-center"):
+                    cmp_run_btn = ui.button("A vs B を比較する", color="primary")
+                    ui.button(
+                        "ブラインド人間採点シートをDL",
+                        on_click=lambda: ui.download(
+                            generate_blind_human_sheet(
+                                [("Text_A", cmp_a.value), ("Text_B", cmp_b.value)],
+                                genre=cmp_genre.value,
+                                audience=cmp_aud.value,
+                            )[0].encode("utf-8"),
+                            "blind_eval_sheet.md",
+                        ),
+                    ).props("outline")
+
+                cmp_status_card = ui.card().classes(
+                    "w-full p-3 bg-indigo-50/60 border border-indigo-200 shadow-none"
+                )
+                cmp_status_card.set_visibility(False)
+                with cmp_status_card:
+                    with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
+                        with ui.row().classes("items-center gap-2"):
+                            cmp_spinner = ui.spinner("dots", size="sm", color="primary")
+                            cmp_badge = ui.badge("待機中", color="indigo")
+                            cmp_msg_lbl = ui.label("").classes("text-sm font-medium text-slate-800")
+                        cmp_time_lbl = ui.label("").classes("text-xs font-mono text-slate-600")
+                    cmp_progress_bar = ui.linear_progress(value=0.0, show_value=False, color="primary").classes(
+                        "w-full mt-1"
+                    )
+
+                def _sync_cmp_status() -> None:
+                    st = cmp_tracker.read_state()
+                    kind = st["status_kind"]
+                    elapsed_txt = _format_elapsed_ja(st["elapsed"])
+                    ratio = st["completed"] / max(st["total"], 1)
+                    cmp_progress_bar.value = round(min(1.0, max(0.0, ratio)), 3)
+                    cmp_msg_lbl.text = st["message"]
+                    cmp_time_lbl.text = f"工程 {st['completed']}/{st['total']} ｜ 経過 {elapsed_txt}"
+                    if kind == "running":
+                        cmp_spinner.set_visibility(True)
+                        cmp_badge.text = st["mode_label"] or "実行中"
+                        cmp_badge.set_background_color("indigo")
+                        cmp_progress_bar.props("color=primary")
+                    elif kind == "done":
+                        cmp_spinner.set_visibility(False)
+                        cmp_badge.text = "完了"
+                        cmp_badge.set_background_color("green")
+                        cmp_progress_bar.value = 1.0
+                        cmp_progress_bar.props("color=green")
+                    elif kind == "error":
+                        cmp_spinner.set_visibility(False)
+                        cmp_badge.text = "エラー"
+                        cmp_badge.set_background_color("red")
+                        cmp_progress_bar.props("color=red")
+
+                cmp_timer = ui.timer(0.25, _sync_cmp_status, active=False)
                 cmp_box = ui.column().classes("w-full gap-3 mt-3")
 
                 async def on_run_compare() -> None:
+                    if cmp_run_guard["active"]:
+                        ui.notify("現在 A/B 比較を実行中です", type="info")
+                        return
                     try:
                         jcfg = cmp_judge_ctrl["get_config"]()
+                    except Exception as exc:
+                        ui.notify(f"パラメータ設定エラー: {exc}", type="negative")
+                        return
 
-                        def _do_cmp() -> tuple[DocumentReport, DocumentReport, dict[str, Any] | None]:
-                            ra = evaluate_document(cmp_a.value, doc_id="Text_A", genre=cmp_genre.value, audience=cmp_aud.value)
-                            rb = evaluate_document(cmp_b.value, doc_id="Text_B", genre=cmp_genre.value, audience=cmp_aud.value)
-                            pw = None
-                            if jcfg is not None:
-                                ra = apply_llm_judge_to_document(cmp_a.value, ra, jcfg)
-                                rb = apply_llm_judge_to_document(cmp_b.value, rb, jcfg)
-                                pw = judge_pairwise_position_swapped(
-                                    cmp_a.value, cmp_b.value, jcfg, genre=cmp_genre.value, audience=cmp_aud.value
-                                )
-                            return ra, rb, pw
-
-                        ra, rb, pw = await asyncio.to_thread(_do_cmp)
+                    cmp_run_guard["active"] = True
+                    cmp_run_btn.disable()
+                    cmp_run_btn.props(add="loading")
+                    cmp_status_card.set_visibility(True)
+                    cmp_tracker.start(
+                        "A/B 比較を実行中...",
+                        total=4 if jcfg is not None else 2,
+                        mode_label="並列LLM比較中" if jcfg is not None else "ローカル比較中",
+                    )
+                    _sync_cmp_status()
+                    cmp_timer.activate()
+                    try:
+                        ra, rb, pw = await asyncio.to_thread(
+                            _run_compare_evaluation,
+                            cmp_a.value,
+                            cmp_b.value,
+                            cmp_genre.value,
+                            cmp_aud.value,
+                            jcfg,
+                            progress_callback=cmp_tracker.update,
+                        )
                         cmp_box.clear()
                         with cmp_box:
                             rows = []
@@ -900,22 +1383,19 @@ def create_web_app(leaderboard_path: str | Path = DEFAULT_LEADERBOARD_PATH) -> N
                                     ).classes("font-bold")
                                     ui.label(f"(A,B)順: {pw['reason_ab']}").classes("text-xs")
                                     ui.label(f"(B,A)順: {pw['reason_ba']}").classes("text-xs")
+                        cmp_tracker.finish_done("A vs B 比較が完了しました")
+                        ui.notify("A vs B 比較が完了しました", type="positive")
                     except Exception as exc:
+                        cmp_tracker.finish_error(f"比較エラー: {exc}")
                         ui.notify(f"比較エラー: {exc}", type="negative")
+                    finally:
+                        cmp_timer.deactivate()
+                        _sync_cmp_status()
+                        cmp_run_btn.props(remove="loading")
+                        cmp_run_btn.enable()
+                        cmp_run_guard["active"] = False
 
-                with ui.row().classes("gap-3 my-2"):
-                    ui.button("A vs B を比較する", on_click=on_run_compare, color="primary")
-                    ui.button(
-                        "ブラインド人間採点シートをDL",
-                        on_click=lambda: ui.download(
-                            generate_blind_human_sheet(
-                                [("Text_A", cmp_a.value), ("Text_B", cmp_b.value)],
-                                genre=cmp_genre.value,
-                                audience=cmp_aud.value,
-                            )[0].encode("utf-8"),
-                            "blind_eval_sheet.md",
-                        ),
-                    ).props("outline")
+                cmp_run_btn.on_click(on_run_compare)
 
             # ==============================================================
             # Tab 3: Generate & Benchmark Models via API
@@ -1132,13 +1612,25 @@ def create_web_app(leaderboard_path: str | Path = DEFAULT_LEADERBOARD_PATH) -> N
                 ui.separator().classes("my-3")
 
                 # --- Dataset & Execution Controls ---
-                ui.label("2. 評価データセット・反復回数").classes("text-sm font-bold text-slate-800 mb-1")
+                ui.label("2. 評価データセット・反復回数・並列実行").classes("text-sm font-bold text-slate-800 mb-1")
                 with ui.row().classes("w-full gap-4 items-end flex-wrap"):
                     ds_choices = {k: f"{k} ({v['count']}問)" for k, v in DATASET_CATALOG.items()}
                     ds_choices["custom_prompt"] = "単発カスタムプロンプト"
                     r_dataset = ui.select(ds_choices, value="ja-quick-6", label="評価データセット").classes("w-64")
                     r_trials = ui.number(label="反復回数 (trials)", value=1, min=1, max=5, precision=0).classes("w-36")
+                    r_max_workers = ui.number(
+                        label="並列実行数 (max_workers)",
+                        value=DEFAULT_MAX_WORKERS,
+                        min=1,
+                        max=16,
+                        precision=0,
+                    ).classes("w-44")
                     r_record_lb = ui.checkbox("結果をリーダーボードに保存する", value=True)
+
+                ui.label(
+                    "⚡ 並列処理対応: 並列実行数 2 以上で複数モデル・複数課題を同時実行します"
+                    "（1=直列 / クラウドAPI推奨: 4〜8 / ローカルOllama推奨: 1〜2）。"
+                ).classes("text-xs text-slate-500 mt-1")
 
                 r_custom_prompt = ui.textarea(
                     label="単発カスタムプロンプト（上で『単発カスタムプロンプト』を選んだ場合に使用）",
@@ -1160,10 +1652,228 @@ def create_web_app(leaderboard_path: str | Path = DEFAULT_LEADERBOARD_PATH) -> N
                 ui.label("4. LLM採点の併用（任意）").classes("text-sm font-bold text-slate-800 mt-3 mb-1")
                 r_judge_ctrl = _create_judge_selector("LLM採点の併用")
 
-                r_status = ui.label("").classes("text-sm text-indigo-700 font-medium mt-2")
-                r_out_box = ui.column().classes("w-full gap-4 mt-2")
+                bench_tracker = _LiveBenchmarkTracker()
+                bench_run_state: dict[str, Any] = {
+                    "active": False,
+                    "cancel_event": None,
+                    "log_cursor": 0,
+                    "last_active_render": 0.0,
+                    "last_active_sig": (),
+                }
+                per_model_ui_refs: dict[str, dict[str, Any]] = {}
+
+                with ui.row().classes("w-full items-center gap-3 my-3"):
+                    run_bench_btn = ui.button("🚀 API生成＆ベンチマークを実行", color="primary")
+                    cancel_bench_btn = ui.button("⏹ 実行を中断", color="negative").props("outline")
+                    cancel_bench_btn.set_visibility(False)
+
+                # --- Live Execution Status Panel ---
+                r_status_card = ui.card().classes(
+                    "w-full p-4 bg-slate-50 border border-indigo-200 shadow-none"
+                )
+                r_status_card.set_visibility(False)
+                with r_status_card:
+                    with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
+                        with ui.row().classes("items-center gap-2 flex-wrap"):
+                            r_spinner = ui.spinner("dots", size="md", color="primary")
+                            r_status_badge = ui.badge("待機中", color="indigo")
+                            r_headline_lbl = ui.label("").classes("text-sm font-bold text-slate-800")
+                        r_timing_lbl = ui.label("").classes("text-xs font-mono text-slate-600")
+
+                    with ui.row().classes("w-full items-center justify-between gap-2 mt-1 flex-wrap"):
+                        r_counts_lbl = ui.label("").classes("text-xs text-slate-700 font-medium")
+                        r_mode_lbl = ui.label("").classes("text-xs font-mono text-indigo-700")
+
+                    r_progress_bar = ui.linear_progress(
+                        value=0.0,
+                        show_value=False,
+                        size="10px",
+                        color="primary",
+                    ).classes("w-full rounded mt-1")
+
+                    r_per_model_section = ui.column().classes("w-full gap-1.5 mt-3")
+                    r_active_section = ui.column().classes("w-full gap-1 mt-2")
+                    with r_active_section:
+                        r_active_header = ui.label("🔄 現在実行中のタスク").classes(
+                            "text-xs font-semibold text-slate-600"
+                        )
+                        r_active_chips = ui.row().classes("w-full gap-1.5 flex-wrap")
+
+                    with ui.expansion("📋 実行ログ（リアルタイム）", value=True).classes(
+                        "w-full bg-white border border-slate-200 rounded mt-2"
+                    ):
+                        r_live_log = ui.log(max_lines=250).classes(
+                            "w-full h-36 text-xs font-mono bg-slate-900 text-slate-100 rounded p-2"
+                        )
+
+                r_out_box = ui.column().classes("w-full gap-4 mt-3")
+
+                def _init_per_model_status_rows(model_labels: list[str], per_model_total: int) -> None:
+                    r_per_model_section.clear()
+                    per_model_ui_refs.clear()
+                    with r_per_model_section:
+                        ui.label("📊 モデル別進捗").classes("text-xs font-semibold text-slate-600")
+                        for lbl in model_labels:
+                            with ui.card().classes("w-full p-2.5 bg-white border border-slate-200 shadow-none"):
+                                with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
+                                    with ui.row().classes("items-center gap-2 flex-wrap"):
+                                        ui.label(lbl).classes("text-xs font-bold font-mono text-slate-800")
+                                        b_gen = ui.badge("生成中 0", color="blue").props("dense")
+                                        b_gen.set_visibility(False)
+                                        b_judge = ui.badge("LLM採点中 0", color="purple").props("dense")
+                                        b_judge.set_visibility(False)
+                                        b_fail = ui.badge("失敗 0", color="red").props("dense")
+                                        b_fail.set_visibility(False)
+                                    stats_lbl = ui.label(f"0 / {per_model_total} 完了").classes(
+                                        "text-xs font-mono text-slate-600"
+                                    )
+                                pbar = ui.linear_progress(value=0.0, show_value=False, color="primary").classes(
+                                    "w-full mt-1"
+                                )
+                            per_model_ui_refs[lbl] = {
+                                "b_gen": b_gen,
+                                "b_judge": b_judge,
+                                "b_fail": b_fail,
+                                "stats_lbl": stats_lbl,
+                                "pbar": pbar,
+                            }
+
+                def _sync_bench_status(*, force_active_render: bool = False) -> None:
+                    state, new_logs, next_cursor = bench_tracker.read_state(bench_run_state["log_cursor"])
+                    bench_run_state["log_cursor"] = next_cursor
+                    for line in new_logs:
+                        r_live_log.push(line)
+
+                    kind = state["status_kind"]
+                    snap: BenchmarkProgress | None = state["progress"]
+                    elapsed_str = _format_elapsed_ja(state["elapsed"])
+
+                    if snap is not None:
+                        pct = int(round(snap.progress_ratio * 100))
+                        r_progress_bar.value = round(snap.progress_ratio, 3)
+                        eta_txt = (
+                            f" ・ 残り目安 約{_format_elapsed_ja(snap.eta_seconds)}"
+                            if snap.eta_seconds is not None and kind == "running"
+                            else ""
+                        )
+                        r_timing_lbl.text = f"経過 {elapsed_str}{eta_txt}"
+                        r_counts_lbl.text = (
+                            f"進捗: {snap.completed} / {snap.total} 件 ({pct}%) "
+                            f"｜ 同時実行中: {snap.in_flight}件"
+                            + (f" ｜ 失敗: {snap.failed}件" if snap.failed else "")
+                        )
+                        r_mode_lbl.text = (
+                            f"⚡ 並列実行 (最大 {snap.max_workers} 並列)"
+                            if snap.max_workers > 1
+                            else "⏩ 直列実行 (1並列)"
+                        )
+
+                        # Update per-model rows in-place (zero widget rebuild flicker)
+                        for m_lbl, m_st in snap.per_model_status.items():
+                            refs = per_model_ui_refs.get(m_lbl)
+                            if not refs:
+                                continue
+                            m_tot = max(1, int(m_st.get("total", 0)))
+                            m_done = int(m_st.get("completed", 0))
+                            m_gen = int(m_st.get("generating", 0)) + int(m_st.get("evaluating", 0))
+                            m_jud = int(m_st.get("judging", 0))
+                            m_fail = int(m_st.get("failed", 0))
+                            avg_ms = int(m_st.get("avg_latency_ms", 0))
+
+                            refs["pbar"].value = round(min(1.0, m_done / m_tot), 3)
+                            lat_str = f" ・ 平均 {avg_ms:,}ms" if avg_ms > 0 else ""
+                            refs["stats_lbl"].text = f"{m_done} / {m_tot} 完了{lat_str}"
+
+                            refs["b_gen"].set_visibility(m_gen > 0)
+                            if m_gen > 0:
+                                refs["b_gen"].text = f"生成中 {m_gen}"
+                            refs["b_judge"].set_visibility(m_jud > 0)
+                            if m_jud > 0:
+                                refs["b_judge"].text = f"LLM採点中 {m_jud}"
+                            refs["b_fail"].set_visibility(m_fail > 0)
+                            if m_fail > 0:
+                                refs["b_fail"].text = f"失敗 {m_fail}"
+
+                            if m_fail > 0:
+                                refs["pbar"].props("color=red")
+                            elif m_done >= m_tot:
+                                refs["pbar"].props("color=green")
+                            else:
+                                refs["pbar"].props("color=primary")
+
+                        # Update active in-flight task chips
+                        active_items = snap.active_items
+                        r_active_section.set_visibility(kind == "running" and len(active_items) > 0)
+                        active_sig = tuple((it["doc_id"], it["stage"]) for it in active_items)
+                        now_mono = time.perf_counter()
+                        if (
+                            kind == "running"
+                            and (
+                                force_active_render
+                                or active_sig != bench_run_state["last_active_sig"]
+                                or (now_mono - bench_run_state["last_active_render"]) >= 0.9
+                            )
+                        ):
+                            bench_run_state["last_active_sig"] = active_sig
+                            bench_run_state["last_active_render"] = now_mono
+                            r_active_header.text = f"🔄 現在実行中のタスク ({len(active_items)}件同時実行中)"
+                            r_active_chips.clear()
+                            with r_active_chips:
+                                for it in active_items:
+                                    st_label, st_col = _STAGE_LABEL_JA.get(
+                                        it.get("stage", ""), ("処理中", "indigo")
+                                    )
+                                    item_sec = max(0.0, now_mono - float(it.get("started_monotonic", now_mono)))
+                                    ui.badge(
+                                        f"{st_label}: {it['doc_id']} ({item_sec:.1f}秒)",
+                                        color=st_col,
+                                    ).props("outline")
+                    else:
+                        r_timing_lbl.text = f"経過 {elapsed_str}"
+
+                    r_headline_lbl.text = state["headline"]
+                    if kind == "running":
+                        r_spinner.set_visibility(True)
+                        mw = state["max_workers"]
+                        if snap is not None and snap.phase == "aggregating":
+                            r_status_badge.text = "集計・保存中"
+                        else:
+                            r_status_badge.text = f"並列実行中 ({mw}並列)" if mw > 1 else "直列実行中"
+                        r_status_badge.set_background_color("indigo")
+                        r_progress_bar.props("color=primary")
+                    elif kind == "done":
+                        r_spinner.set_visibility(False)
+                        r_status_badge.text = "完了"
+                        r_status_badge.set_background_color("green")
+                        r_progress_bar.value = 1.0
+                        r_progress_bar.props("color=green")
+                    elif kind == "cancelled":
+                        r_spinner.set_visibility(False)
+                        r_status_badge.text = "中断"
+                        r_status_badge.set_background_color("orange")
+                        r_progress_bar.props("color=orange")
+                    elif kind == "error":
+                        r_spinner.set_visibility(False)
+                        r_status_badge.text = "エラー"
+                        r_status_badge.set_background_color("red")
+                        r_progress_bar.props("color=red")
+
+                bench_timer = ui.timer(0.25, _sync_bench_status, active=False)
+
+                def on_cancel_bench() -> None:
+                    ev = bench_run_state.get("cancel_event")
+                    if ev is not None and not ev.is_set():
+                        ev.set()
+                        bench_tracker.mark_cancelling()
+                        cancel_bench_btn.disable()
+                        _sync_bench_status(force_active_render=True)
+                        ui.notify("中断リクエストを送信しました", type="warning")
 
                 async def on_run_bench() -> None:
+                    if bench_run_state["active"]:
+                        ui.notify("現在ベンチマークを実行中です", type="info")
+                        return
+
                     _refresh_env_and_cards()
                     selected_presets_list = _ordered_selected_presets()
                     specs = _collect_target_specs(
@@ -1182,47 +1892,101 @@ def create_web_app(leaderboard_path: str | Path = DEFAULT_LEADERBOARD_PATH) -> N
                             custom_base_url=r_baseurl.value,
                             inference_params=inf_params,
                         )
-                    except Exception as exc:
-                        ui.notify(f"パラメータ設定エラー: {exc}", type="negative")
-                        return
-
-                    r_status.text = (
-                        f"モデルAPI呼び出し・評価を実行中... "
-                        f"（対象: {len(cfgs)}モデル / 推論設定: {_format_inference_params_summary(inf_params)}）"
-                    )
-                    try:
                         if r_dataset.value == "custom_prompt":
                             if not r_custom_prompt.value.strip():
                                 ui.notify("カスタムプロンプトを入力してください", type="warning")
-                                r_status.text = ""
                                 return
                             ds_name = "custom"
                             tasks = [EvalTask(task_id="custom_01", prompt=r_custom_prompt.value.strip())]
                         else:
                             ds_name, tasks = get_dataset_tasks(r_dataset.value)
 
+                        trials_val = max(1, int(r_trials.value or 1))
+                        workers_val = max(1, min(16, int(r_max_workers.value or DEFAULT_MAX_WORKERS)))
+
+                        # Pre-resolve target labels so missing API keys fail immediately before UI enters running state.
+                        model_labels: list[str] = []
+                        for cfg in cfgs:
+                            _, _, _, _, lbl = cfg.resolve()
+                            if lbl not in model_labels:
+                                model_labels.append(lbl)
+                    except Exception as exc:
+                        ui.notify(f"設定エラー: {exc}", type="negative")
+                        return
+
+                    total_jobs = len(cfgs) * len(tasks) * trials_val
+                    per_model_total = len(tasks) * trials_val
+                    cancel_ev = threading.Event()
+                    bench_run_state["active"] = True
+                    bench_run_state["cancel_event"] = cancel_ev
+                    bench_run_state["log_cursor"] = 0
+                    bench_run_state["last_active_sig"] = ()
+                    bench_run_state["last_active_render"] = 0.0
+
+                    r_live_log.clear()
+                    r_active_chips.clear()
+                    _init_per_model_status_rows(model_labels, per_model_total)
+                    r_status_card.set_visibility(True)
+
+                    run_bench_btn.disable()
+                    run_bench_btn.props(add="loading")
+                    cancel_bench_btn.enable()
+                    cancel_bench_btn.set_visibility(True)
+
+                    start_headline = (
+                        f"実行中: {len(cfgs)}モデル × {len(tasks)}課題 × {trials_val}回 = 計{total_jobs}件 "
+                        f"（推論設定: {_format_inference_params_summary(inf_params)}）"
+                    )
+                    bench_tracker.start(
+                        headline=start_headline,
+                        max_workers=workers_val,
+                        total=total_jobs,
+                        model_labels=model_labels,
+                    )
+                    _sync_bench_status(force_active_render=True)
+                    bench_timer.activate()
+
+                    try:
                         corpus = await asyncio.to_thread(
                             run_generation_benchmark,
                             cfgs,
                             tasks,
                             dataset_name=ds_name,
-                            trials=int(r_trials.value or 1),
+                            trials=trials_val,
                             judge_config=j_cfg,
                             save_outputs_path=Path("results/latest_outputs.jsonl"),
                             record_leaderboard=bool(r_record_lb.value),
                             leaderboard_path=leaderboard_path,
+                            max_workers=workers_val,
+                            status_callback=bench_tracker.on_progress,
+                            cancel_event=cancel_ev,
                         )
-                        r_status.text = f"完了: {len(corpus.documents)}件を生成・評価しました（results/latest_outputs.jsonl に保存済み）"
+                        bench_tracker.finish_done(
+                            f"完了: {len(corpus.documents)}件を生成・評価しました（results/latest_outputs.jsonl に保存済み）"
+                        )
                         r_out_box.clear()
                         with r_out_box:
                             ui.markdown(render_markdown_report(corpus))
                         refresh_leaderboard_view()
                         ui.notify("ベンチマーク評価が完了しました", type="positive")
+                    except BenchmarkCancelledError as exc:
+                        bench_tracker.finish_cancelled(str(exc))
+                        ui.notify("ベンチマーク実行を中断しました", type="warning")
                     except Exception as exc:
-                        r_status.text = f"エラー: {exc}"
+                        bench_tracker.finish_error(str(exc))
                         ui.notify(f"実行エラー: {exc}", type="negative")
+                    finally:
+                        bench_timer.deactivate()
+                        _sync_bench_status(force_active_render=True)
+                        run_bench_btn.props(remove="loading")
+                        run_bench_btn.enable()
+                        cancel_bench_btn.set_visibility(False)
+                        cancel_bench_btn.enable()
+                        bench_run_state["active"] = False
+                        bench_run_state["cancel_event"] = None
 
-                ui.button("API生成＆ベンチマークを実行", on_click=on_run_bench, color="primary").classes("my-3")
+                run_bench_btn.on_click(on_run_bench)
+                cancel_bench_btn.on_click(on_cancel_bench)
 
             # ==============================================================
             # Tab 4: Persistent Leaderboard + Interactive Weight Simulator
