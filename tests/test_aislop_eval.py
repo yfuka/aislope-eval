@@ -246,3 +246,28 @@ def test_cli_and_nicegui_web_helpers(tmp_path: Path) -> None:
     fb.write_text("古いログを圧縮して空き容量を2GB増やしました。", encoding="utf-8")
     assert run_cli(["compare", str(fa), str(fb), "--format", "json"]) == 0
     assert len(compare_texts(fa.read_text(encoding="utf-8"), fb.read_text(encoding="utf-8")).documents) == 2
+
+
+def test_dotenv_loading_and_base_url_env(tmp_path: Path, monkeypatch) -> None:
+    from aislop_eval.llm.providers import ensure_dotenv_loaded
+
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.delenv("OLLAMA_BASE_URL", raising=False)
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "GEMINI_API_KEY=dummy_gemini_from_dotenv\nOLLAMA_BASE_URL=http://127.0.0.1:11435\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    ensure_dotenv_loaded()
+
+    g_cfg = ModelEndpointConfig.from_target_spec("gemini:gemini-2.5-flash")
+    prov, _, key, _, _ = g_cfg.resolve()
+    assert prov == "gemini"
+    assert key == "dummy_gemini_from_dotenv"
+
+    o_cfg = ModelEndpointConfig.from_target_spec("ollama:qwen2.5:7b")
+    _, _, _, b_url, _ = o_cfg.resolve()
+    assert b_url == "http://127.0.0.1:11435"

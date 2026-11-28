@@ -5,5 +5,8 @@ __pycache__/
 dist/
 build/
 *.egg-info/
+.env
+.env.*
+!.env.example
 human_eval_sheet.md
 human_eval_key.json

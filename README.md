@@ -56,12 +56,23 @@ uv run aislop-eval datasets ja-core-24
 
 ---
 
-## セットアップ（`uv` 対応・OS非依存）
+## セットアップと環境変数の配置（`uv` 対応・OS非依存）
+
+APIキーやカスタムエンドポイントURLは、プロジェクト直下の **`.env` ファイル** に配置します（CLI・NiceGUI Web画面のどちらからでも起動時に自動で読み込まれ、`.gitignore` によりGit管理から除外されます）。
 
 ```sh
 uv sync
+cp .env.example .env   # 利用するプロバイダのAPIキーを .env に記入
 uv run aislop-eval --help
 ```
+
+主な設定項目（[.env.example](./.env.example) 参照）：
+- `GEMINI_API_KEY`（または `GOOGLE_API_KEY`）
+- `OPENAI_API_KEY` / `OPENAI_BASE_URL`（OpenRouter・vLLM・LM Studio等の互換サーバー利用時）
+- `ANTHROPIC_API_KEY`
+- `OLLAMA_BASE_URL`（ローカルの既定値 `http://localhost:11434` から変更する場合のみ。APIキーは不要）
+
+※ OSやシェル側ですでに環境変数がエクスポートされている場合は、シェル側の値が優先されます。
 
 > **補足**：Windowsのアプリケーション制御ポリシー（Smart App Control等）で `.venv` 内のスクリプト実行ラッパーがブロックされる環境では、`uv run python -m aislop_eval` で全OS共通動作します。
 

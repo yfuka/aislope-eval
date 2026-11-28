@@ -8,8 +8,9 @@ authors = [
 ]
 requires-python = ">=3.13"
 dependencies = [
-    "httpx>=0.29.0",
-    "nicegui>=4.1.0",
+    "httpx>=0.28.1",
+    "nicegui>=4.0.0",
+    "python-dotenv>=1.2.0",
     "rich>=15.0.0",
     "sudachidict-core>=20261015",
     "sudachipy>=0.7.0",
@@ -26,3 +27,6 @@ build-backend = "uv_build"
 dev = [
     "pytest>=9.2.0",
 ]
+
+[tool.uv]
+exclude-newer = "14 days"

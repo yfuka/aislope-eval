@@ -6,9 +6,11 @@ import os
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Literal
 
 import httpx
+from dotenv import load_dotenv
 
 ProviderName = Literal["gemini", "openai", "anthropic", "ollama"]
 AutoOrProvider = Literal["auto", "gemini", "openai", "anthropic", "ollama"]
@@ -21,7 +23,18 @@ DEFAULT_MODELS: dict[ProviderName, str] = {
 }
 
 
+def ensure_dotenv_loaded(dotenv_path: str | Path | None = None) -> None:
+    """Load variables from `.env` in CWD (without overriding already-exported shell env vars)."""
+    if dotenv_path is not None:
+        load_dotenv(dotenv_path=Path(dotenv_path), override=False)
+    else:
+        cwd_env = Path.cwd() / ".env"
+        if cwd_env.exists():
+            load_dotenv(dotenv_path=cwd_env, override=False)
+
+
 def resolve_api_key(provider: ProviderName, explicit_key: str | None = None, api_key_env: str | None = None) -> str | None:
+    ensure_dotenv_loaded()
     if explicit_key:
         return explicit_key
     if api_key_env:
@@ -35,7 +48,19 @@ def resolve_api_key(provider: ProviderName, explicit_key: str | None = None, api
     return None
 
 
+def resolve_base_url(provider: ProviderName, explicit_base_url: str | None = None) -> str | None:
+    ensure_dotenv_loaded()
+    if explicit_base_url:
+        return explicit_base_url
+    if provider == "openai":
+        return os.environ.get("OPENAI_BASE_URL") or None
+    if provider == "ollama":
+        return os.environ.get("OLLAMA_BASE_URL") or os.environ.get("OLLAMA_HOST") or None
+    return None
+
+
 def detect_available_provider() -> ProviderName:
+    ensure_dotenv_loaded()
     if os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"):
         return "gemini"
     if os.environ.get("OPENAI_API_KEY"):
@@ -112,15 +137,16 @@ class ModelEndpointConfig:
         )
         model = self.model or DEFAULT_MODELS[prov]
         key = resolve_api_key(prov, self.api_key, self.api_key_env)
-        if prov in ("gemini", "openai", "anthropic") and not key and not self.base_url:
+        effective_base_url = resolve_base_url(prov, self.base_url)
+        if prov in ("gemini", "openai", "anthropic") and not key and not effective_base_url:
             env_hint = {
                 "gemini": "GEMINI_API_KEY または GOOGLE_API_KEY",
                 "openai": "OPENAI_API_KEY",
                 "anthropic": "ANTHROPIC_API_KEY",
             }[prov]
-            raise ValueError(f"{prov} の呼び出しには環境変数 {env_hint} の設定が必要です。")
+            raise ValueError(f"{prov} の呼び出しには環境変数（または .env ファイルの） {env_hint} の設定が必要です。")
         label = self.label or f"{prov}:{model}"
-        return prov, model, key, self.base_url, label
+        return prov, model, key, effective_base_url, label
 
 
 @dataclass
