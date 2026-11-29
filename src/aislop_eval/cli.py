@@ -45,7 +45,7 @@ from aislop_eval.benchmark.suite import (
 )
 from aislop_eval.core.diversity import evaluate_homogenization
 from aislop_eval.core.evaluator import evaluate_document
-from aislop_eval.core.models import CorpusReport, DocumentReport, EvalTask, Genre, Language
+from aislop_eval.core.models import CorpusReport, DocumentReport, EvalTask, Language
 from aislop_eval.llm.judge import (
     JudgeConfig,
     apply_llm_judge_to_document,
@@ -120,7 +120,6 @@ def _load_inputs(
                     {
                         "id": doc_id,
                         "text": str(txt),
-                        "genre": obj.get("genre"),
                         "audience": obj.get("audience"),
                         "prompt": obj.get("prompt"),
                     }
@@ -142,7 +141,6 @@ def evaluate_batch_records(
     records: list[dict[str, Any]],
     *,
     language: Language | None = None,
-    genre: Genre = "general",
     audience: str = "",
     task_prompt: str = "",
     min_chars: int | None = None,
@@ -162,7 +160,6 @@ def evaluate_batch_records(
     def _eval_one(idx: int, rec: dict[str, Any]) -> tuple[int, DocumentReport, str]:
         txt = str(rec["text"])
         rec_id = str(rec["id"])
-        rec_genre: Genre = rec.get("genre") or genre
         rec_aud = str(rec.get("audience") or audience)
         rec_prompt = str(rec.get("prompt") or task_prompt)
 
@@ -170,7 +167,6 @@ def evaluate_batch_records(
             txt,
             doc_id=rec_id,
             language=language,
-            genre=rec_genre,
             audience=rec_aud,
             min_chars=min_chars,
             max_chars=max_chars,
@@ -247,12 +243,6 @@ def _add_context_args(parser: argparse.ArgumentParser) -> None:
         choices=["auto", "ja", "en"],
         default="auto",
         help="対象言語（既定: auto 自動判定）",
-    )
-    parser.add_argument(
-        "--genre",
-        choices=["general", "business", "business_email", "tech", "casual", "essay"],
-        default="general",
-        help="想定ジャンル（ビジネス文書・業務メール・技術文書等で箇条書き・リズム・言葉遣い基準を調整）",
     )
     parser.add_argument(
         "--audience",
@@ -423,7 +413,6 @@ def build_parser() -> argparse.ArgumentParser:
     # 6. sheet
     p_sheet = sub.add_parser("sheet", help="人間評価用のブラインド（匿名・ランダム順）採点シートを生成する")
     p_sheet.add_argument("targets", nargs="+", help="採点シートに含めるファイルまたはJSONL")
-    p_sheet.add_argument("--genre", default="general", help="想定ジャンル")
     p_sheet.add_argument("--audience", default="", help="想定読者・関係性")
     p_sheet.add_argument("--prompt", default="", help="元の依頼プロンプト")
     p_sheet.add_argument("--seed", type=int, default=42, help="シャッフル用の乱数シード")
@@ -517,7 +506,6 @@ def run_cli(argv: list[str] | None = None) -> int:
                     corpus = evaluate_batch_records(
                         records,
                         language=lang,
-                        genre=args.genre,
                         audience=args.audience,
                         task_prompt=args.prompt,
                         min_chars=args.min_chars,
@@ -534,7 +522,6 @@ def run_cli(argv: list[str] | None = None) -> int:
                 corpus = evaluate_batch_records(
                     records,
                     language=lang,
-                    genre=args.genre,
                     audience=args.audience,
                     task_prompt=args.prompt,
                     min_chars=args.min_chars,
@@ -570,7 +557,6 @@ def run_cli(argv: list[str] | None = None) -> int:
                     EvalTask(
                         task_id="prompt_01",
                         prompt=args.prompt,
-                        genre=args.genre,
                         audience=args.audience,
                         language=lang,
                     )
@@ -715,7 +701,6 @@ def run_cli(argv: list[str] | None = None) -> int:
                     cmp_corpus = evaluate_batch_records(
                         [rec_a, rec_b],
                         language=lang,
-                        genre=args.genre,
                         audience=args.audience,
                         task_prompt=args.prompt,
                         judge_config=None,
@@ -725,7 +710,6 @@ def run_cli(argv: list[str] | None = None) -> int:
                         pw_payload["meaning_preservation"] = evaluate_revision_meaning_preservation(
                             txt_a,
                             txt_b,
-                            genre=args.genre,
                             config=None,
                         )
                     cmp_corpus.pairwise_comparison = pw_payload
@@ -735,7 +719,6 @@ def run_cli(argv: list[str] | None = None) -> int:
                 base_corpus = evaluate_batch_records(
                     [rec_a, rec_b],
                     language=lang,
-                    genre=args.genre,
                     audience=args.audience,
                     task_prompt=args.prompt,
                     judge_config=None,
@@ -749,7 +732,6 @@ def run_cli(argv: list[str] | None = None) -> int:
                         txt_a,
                         txt_b,
                         j_cfg,
-                        genre=args.genre,
                         audience=args.audience,
                         task_prompt=args.prompt,
                         parallel=True,
@@ -759,7 +741,6 @@ def run_cli(argv: list[str] | None = None) -> int:
                             evaluate_revision_meaning_preservation,
                             txt_a,
                             txt_b,
-                            genre=args.genre,
                             config=j_cfg,
                         )
                         if args.revision
@@ -824,7 +805,6 @@ def run_cli(argv: list[str] | None = None) -> int:
             items = [(str(r["id"]), str(r["text"])) for r in records]
             md_sheet, mapping = generate_blind_human_sheet(
                 items,
-                genre=args.genre,
                 audience=args.audience,
                 task_prompt=args.prompt,
                 seed=args.seed,

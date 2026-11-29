@@ -23,14 +23,17 @@ from aislop_eval.core.lexicon import (
 from aislop_eval.core.models import (
     CriterionScore,
     DocumentReport,
-    Genre,
     Language,
     QualityGateResult,
     SpanFinding,
     score_to_grade,
 )
 from aislop_eval.core.preprocess import ParsedDocument, parse_document
-from aislop_eval.core.yomiyasu_adapter import YomiyasuLintOutcome, run_yomiyasu_lint
+from aislop_eval.core.yomiyasu_adapter import (
+    SEVERITY_WEIGHT,
+    YomiyasuLintOutcome,
+    run_yomiyasu_lint,
+)
 
 _EN_STOPWORDS = frozenset(
     {
@@ -61,10 +64,29 @@ def compute_mattr(tokens: list[str], window: int = 50) -> float:
     return round(statistics.mean(ratios), 3)
 
 
-def _clamp_score(intensity: float) -> tuple[float, float]:
-    clamped = round(min(100.0, max(0.0, intensity)), 1)
-    rubric = round(max(0.0, 2.0 * (1.0 - clamped / 100.0)), 2)
-    return rubric, clamped
+def score_axis_from_findings(
+    findings: list[SpanFinding],
+    char_count: int,
+) -> tuple[float, float, dict[str, int], float]:
+    """Compute (score, intensity, severity_counts, weighted_rate) solely from findings.
+
+    Simple MQM-style error density (single formula for all axes & languages):
+      - Severity weights: high=3, warning=2, info=1
+      - Length unit: max(char_count / 500, 1.0)
+      - weighted_rate = sum(weight) / unit
+      - score = max(0.0, 2.0 - 0.1 * weighted_rate)
+      - intensity = min(100.0, weighted_rate * 5.0)
+    """
+    counts: dict[str, int] = {"high": 0, "warning": 0, "info": 0}
+    total_weight = 0
+    for f in findings:
+        counts[f.severity] = counts.get(f.severity, 0) + 1
+        total_weight += SEVERITY_WEIGHT[f.severity]
+    unit = max(char_count / 500.0, 1.0)
+    weighted_rate = round(total_weight / unit, 2)
+    intensity = round(min(100.0, weighted_rate * 5.0), 1)
+    score = round(max(0.0, 2.0 - 0.1 * weighted_rate), 2)
+    return score, intensity, counts, weighted_rate
 
 
 def _apply_rules(
@@ -100,36 +122,17 @@ def _apply_rules(
     return counts, findings
 
 
-def _infer_effective_genre(genre: Genre, audience: str) -> Genre:
-    if genre != "general" or not audience:
-        return genre
-    aud = audience.lower()
-    if any(k in aud for k in ("友人", "友達", "同僚", "チャット", "カジュアル", "sns", "friend", "casual", "slack")):
-        return "casual"
-    if any(k in aud for k in ("取引先", "顧客", "社外", "メール", "client", "customer", "email")):
-        return "business_email"
-    if any(k in aud for k in ("企画", "提案", "稟議", "報告", "上司", "部長", "経営", "ビジネス", "社内", "business", "boss")):
-        return "business"
-    if any(k in aud for k in ("技術", "エンジニア", "開発者", "仕様", "tech", "developer")):
-        return "tech"
-    if any(k in aud for k in ("エッセイ", "小説", "コラム", "ブログ", "essay", "story")):
-        return "essay"
-    return "general"
-
-
 def evaluate_document(
     text: str,
     *,
     doc_id: str = "doc_1",
     language: Language | None = None,
-    genre: Genre = "general",
     audience: str = "",
     must_include: list[str] | None = None,
     min_chars: int | None = None,
     max_chars: int | None = None,
     evaluate_p1: bool | None = None,
 ) -> DocumentReport:
-    effective_genre = _infer_effective_genre(genre, audience)
     doc = parse_document(text, language)
     lang = doc.language
 
@@ -166,7 +169,7 @@ def evaluate_document(
             all_sentences=doc.all_sentences,
             prose_paragraph_sent_counts=doc.prose_paragraph_sent_counts,
         )
-        yomi = run_yomiyasu_lint(doc.raw_text, genre=effective_genre)
+        yomi = run_yomiyasu_lint(doc.raw_text)
 
     # ------------------------------------------------------------------
     # Non-penalizing diagnostic signals (AI style / rhythm / diversity inputs)
@@ -204,8 +207,8 @@ def evaluate_document(
     # Non-adjacent checks catch AI-style repetition across intro / body / summary sections.
     adj_overlaps: list[float] = []
     min_lemmas = 5
-    adj_jacc_thresh = 0.64 if effective_genre == "tech" else 0.58
-    non_adj_jacc_thresh = 0.50 if effective_genre == "tech" else 0.48
+    adj_jacc_thresh = 0.60
+    non_adj_jacc_thresh = 0.49
     if lang == "ja" and ja_res:
         lemma_sets = [s for s in ja_res.content_lemmas_per_sent if len(s) >= min_lemmas]
     else:
@@ -241,7 +244,7 @@ def evaluate_document(
                 line=1,
                 message="前後の文で同じキーワードを言い換えて繰り返しており、回りくどく水増しされています。",
                 suggestion="重複する抽象説明を1文にまとめ、具体例や数字に絞ります。",
-                severity="warning",
+                severity="high" if high_overlap_pairs >= 3 else "warning",
             )
         )
     if non_adj_overlap_pairs >= 2:
@@ -254,7 +257,7 @@ def evaluate_document(
                 line=1,
                 message="離れた箇所やまとめで同じ内容・語彙を繰り返し述べており、文書全体が冗長になっています。",
                 suggestion="重複する説明を1箇所に集約し、繰り返しの言い換えを削ります。",
-                severity="warning",
+                severity="high" if non_adj_overlap_pairs >= 3 else "warning",
             )
         )
 
@@ -318,7 +321,7 @@ def evaluate_document(
         buzz_cnt = l1_counts.get("ja_biz_buzzword", 0)
         cushion_cnt = l4_counts.get("ja_biz_wordy_cushion", 0)
         for f in l1_findings:
-            if f.rule_id == "ja_biz_buzzword" and (effective_genre == "tech" or buzz_cnt < 2):
+            if f.rule_id == "ja_biz_buzzword" and buzz_cnt < 2:
                 continue
             all_findings.append(f)
         all_findings.extend(l2_findings)
@@ -327,13 +330,9 @@ def evaluate_document(
                 continue
             all_findings.append(f)
 
-        # ---- L1: 語句・表記の明瞭さ (Lexical Clarity) ----
-        kanji_thresh = (
-            0.52 if effective_genre == "tech"
-            else (0.48 if effective_genre == "business" else 0.45)
-        )
-        kanji_excess = max(0.0, ja_res.kanji_ratio - kanji_thresh)
-        if kanji_excess > 0.04 and doc.char_count >= 120:
+        # ---- L1: 語句・言葉遣いの明瞭さ (Lexical & Wording Clarity) ----
+        kanji_thresh = 0.50
+        if ja_res.kanji_ratio > kanji_thresh + 0.04 and doc.char_count >= 120:
             all_findings.append(
                 SpanFinding(
                     criterion_id="L1",
@@ -371,55 +370,13 @@ def evaluate_document(
                 )
             )
 
-        long_kanji_weight = 4.0 if effective_genre == "tech" else 7.0
-        en_gloss_pen = min(18.0, (ja_res.redundant_en_gloss_count - 1) * 6.0) if ja_res.redundant_en_gloss_count >= 2 else 0.0
-        buzz_pen = (
-            min(24.0, (buzz_cnt - 1) * 7.0)
-            if effective_genre != "tech" and buzz_cnt >= 2
-            else 0.0
-        )
-        l1_intensity = (
-            yomi.axis_penalties["L1"]
-            + l1_counts.get("ja_vague_metaphor", 0) * 20.0
-            + l1_counts.get("ja_excess_vocab", 0) * 10.0
-            + l1_counts.get("ja_pronoun_you_they", 0) * 14.0
-            + l1_counts.get("ja_double_honorific", 0) * 16.0
-            + buzz_pen
-            + min(45.0, ja_res.non_jis_kanji_count * 18.0)
-            + min(30.0, ja_res.orthographic_variant_count * 10.0)
-            + en_gloss_pen
-            + (10.0 if mixed_heading_lang else 0.0)
-            + min(24.0, (ja_res.long_kanji_compound_count / max(norm_1k, 0.35)) * long_kanji_weight)
-            + kanji_excess * 140.0
-        )
-        l1_score, l1_intensity = _clamp_score(l1_intensity)
-
         # ---- L2: 文構造・リズムの読みやすさ (Syntactic Clarity & Rhythm) ----
-        inanim_weight = 14.0 if effective_genre == "tech" else 22.0
-        if effective_genre in ("business", "business_email"):
-            sahen_thresh, sahen_scale = 70.0, 0.35
-        elif effective_genre == "tech":
-            sahen_thresh, sahen_scale = 50.0, 0.35
-        else:
-            sahen_thresh, sahen_scale = 45.0, 0.40
-        ending_streak_penalty = (
-            0.0
-            if yomi_has_ending_rep
-            else (
-                (16.0 if ja_res.max_same_ending_streak >= 4 else 0.0)
-                + max(0.0, ja_res.same_ending_pair_ratio - 0.55) * 40.0
-            )
-        )
-        # Rhythm monotony (sentence length / mora CV) for business, email, essay, and general prose
-        rhythm_monotony_pen = 0.0
         if (
-            effective_genre != "tech"
-            and len(doc.prose_sentences) >= 6
+            len(doc.prose_sentences) >= 6
             and sent_len_mean > 0
             and sent_len_cv < 0.24
             and (ja_res.sentence_mora_cv == 0.0 or ja_res.sentence_mora_cv < 0.26)
         ):
-            rhythm_monotony_pen += min(18.0, (0.26 - sent_len_cv) * 100.0)
             all_findings.append(
                 SpanFinding(
                     criterion_id="L2",
@@ -429,85 +386,40 @@ def evaluate_document(
                     line=1,
                     message="すべての文がほぼ同じ長さ・拍数で揃いすぎており、単調で平坦な読み心地になっています。",
                     suggestion="結論や要点を短い文で言い切り、背景説明と長短のメリハリを付けます。",
-                    severity="info",
-                )
-            )
-        if (
-            effective_genre != "tech"
-            and len(doc.prose_paragraph_sent_counts) >= 4
-            and para_sent_cv < 0.12
-        ):
-            rhythm_monotony_pen += 8.0
-
-        # Comma pacing extremes (too sparse or choppy)
-        comma_rhythm_pen = 0.0
-        if doc.prose_char_count >= 200 and ja_res.comma_per_100_chars < 1.2:
-            comma_rhythm_pen = 10.0
-            all_findings.append(
-                SpanFinding(
-                    criterion_id="L2",
-                    rule_id="ja_sparse_commas",
-                    label="読点不足による息継ぎのしにくさ",
-                    excerpt=f"読点密度 {ja_res.comma_per_100_chars:.1f}個/100字",
-                    line=1,
-                    message="文章全体で読点が極端に少なく、意味の切れ目を取りづらくなっています。",
-                    suggestion="条件節や長い修飾の切れ目に適度に読点を入れます。",
-                    severity="info",
-                )
-            )
-        elif doc.prose_char_count >= 200 and ja_res.comma_per_100_chars > 6.2:
-            comma_rhythm_pen = 10.0
-            all_findings.append(
-                SpanFinding(
-                    criterion_id="L2",
-                    rule_id="ja_excess_commas",
-                    label="読点過多によるぶつ切りリズム",
-                    excerpt=f"読点密度 {ja_res.comma_per_100_chars:.1f}個/100字",
-                    line=1,
-                    message="読点が多すぎて視線が細かく止まり、かえってテンポが悪くなっています。",
-                    suggestion="短い主語や修飾の直後にある不要な読点を整理します。",
-                    severity="info",
+                    severity="warning",
                 )
             )
 
-        style_mix_pen = 18.0 if ja_res.style_mix_detected else 0.0
-
-        # Continuous sentence-length load (smooths ceiling effects above 55 chars/sent or >22% 75-99 char sents)
-        mean_len_load = (
-            min(14.0, max(0.0, ja_res.mean_sentence_chars - 55.0) * 0.45)
-            if len(doc.all_sentences) >= 5
-            else 0.0
-        )
-        semi_long_load = (
-            min(12.0, max(0.0, ja_res.semi_overlong_sentence_ratio - 0.22) * 30.0)
-            if len(doc.all_sentences) >= 5
-            else 0.0
-        )
-        l2_intensity = (
-            yomi.axis_penalties["L2"]
-            + l2_counts.get("ja_inanimate_enable", 0) * inanim_weight
-            + l2_counts.get("ja_double_negative", 0) * 8.0
-            + ja_res.overlong_sentence_count * 14.0
-            + ja_res.severe_overlong_sentence_count * 12.0
-            + ja_res.no_comma_long_clause_count * 12.0
-            + mean_len_load
-            + semi_long_load
-            + (ja_res.noun_no_chain_count / norm_1k) * 14.0
-            + ja_res.compound_noun_chain_count * 14.0
-            + min(22.0, max(0.0, ja_res.sahen_noun_per_1k - sahen_thresh) * sahen_scale)
-            + ja_res.doubled_particle_count * 11.0
-            + ja_res.adversative_chain_count * 14.0
-            + ending_streak_penalty
-            + rhythm_monotony_pen
-            + comma_rhythm_pen
-            + style_mix_pen
-        )
-        l2_score, l2_intensity = _clamp_score(l2_intensity)
+        if doc.prose_char_count >= 200:
+            if ja_res.comma_per_100_chars < 1.2:
+                all_findings.append(
+                    SpanFinding(
+                        criterion_id="L2",
+                        rule_id="ja_sparse_commas",
+                        label="読点不足による息継ぎのしにくさ",
+                        excerpt=f"読点密度 {ja_res.comma_per_100_chars:.1f}個/100字",
+                        line=1,
+                        message="文章全体で読点が極端に少なく、意味の切れ目を取りづらくなっています。",
+                        suggestion="条件節や長い修飾の切れ目に適度に読点を入れます。",
+                        severity="info",
+                    )
+                )
+            elif ja_res.comma_per_100_chars > 6.2:
+                all_findings.append(
+                    SpanFinding(
+                        criterion_id="L2",
+                        rule_id="ja_excess_commas",
+                        label="読点過多によるぶつ切りリズム",
+                        excerpt=f"読点密度 {ja_res.comma_per_100_chars:.1f}個/100字",
+                        line=1,
+                        message="読点が多すぎて視線が細かく止まり、かえってテンポが悪くなっています。",
+                        suggestion="短い主語や修飾の直後にある不要な読点を整理します。",
+                        severity="info",
+                    )
+                )
 
         # ---- L3: つながり・流れ (Cohesion & Flow) ----
-        l3_flow_penalty = 0.0
         if ja_res.initial_connective_ratio > 0.33 and len(doc.all_sentences) >= 4:
-            l3_flow_penalty += (ja_res.initial_connective_ratio - 0.28) * 95.0
             all_findings.append(
                 SpanFinding(
                     criterion_id="L3",
@@ -521,7 +433,6 @@ def evaluate_document(
                 )
             )
         if ja_res.initial_demonstrative_ratio > 0.30 and len(doc.all_sentences) >= 4:
-            l3_flow_penalty += (ja_res.initial_demonstrative_ratio - 0.25) * 65.0
             all_findings.append(
                 SpanFinding(
                     criterion_id="L3",
@@ -535,7 +446,6 @@ def evaluate_document(
                 )
             )
         if ja_res.topic_jump_ratio > 0.55:
-            l3_flow_penalty += min(24.0, (ja_res.topic_jump_ratio - 0.50) * 55.0)
             all_findings.append(
                 SpanFinding(
                     criterion_id="L3",
@@ -549,7 +459,6 @@ def evaluate_document(
                 )
             )
         if ja_res.para_initial_demonstrative_count >= 2:
-            l3_flow_penalty += min(20.0, ja_res.para_initial_demonstrative_count * 8.0)
             all_findings.append(
                 SpanFinding(
                     criterion_id="L3",
@@ -559,11 +468,10 @@ def evaluate_document(
                     line=1,
                     message="新しい段落が『これ・それ・その』で始まっており、前段落の何を指すか一目で分かりにくくなっています。",
                     suggestion="段落の冒頭では具体的な主語や名詞を明示します。",
-                    severity="info",
+                    severity="high",
                 )
             )
         if ja_res.nominal_ending_ratio > 0.42 and len(doc.all_sentences) >= 8:
-            l3_flow_penalty += min(18.0, (ja_res.nominal_ending_ratio - 0.35) * 45.0)
             all_findings.append(
                 SpanFinding(
                     criterion_id="L3",
@@ -578,8 +486,6 @@ def evaluate_document(
             )
 
         if doc.bold_colon_items >= 2 and not yomi_has_bold_label:
-            bc_scale = 0.4 if effective_genre == "tech" else 1.0
-            l3_flow_penalty += min(30.0, bold_colon_per_1k * 5.5) * bc_scale
             all_findings.append(
                 SpanFinding(
                     criterion_id="L3",
@@ -589,82 +495,50 @@ def evaluate_document(
                     line=1,
                     message="流れのある説明を『- **項目名**: 説明』の形に機械的に分断しています。",
                     suggestion="文脈をつないで読ませたい箇所は散文にし、不要な太字ラベルを外します。",
-                    severity="warning" if effective_genre != "tech" else "info",
-                )
-            )
-
-        if effective_genre in ("casual", "business_email") and len(doc.headings) >= 1:
-            l3_flow_penalty += min(25.0, len(doc.headings) * 12.0)
-            all_findings.append(
-                SpanFinding(
-                    criterion_id="L3",
-                    rule_id="genre_inappropriate_heading",
-                    label="場面に合わない見出し装飾",
-                    excerpt=doc.headings[0],
-                    line=1,
-                    message="メールやチャットで見出し（#）を使うと文章の流れが不自然に切れます。",
-                    suggestion="見出しを削り、自然な段落分けだけにします。",
                     severity="warning",
                 )
             )
-
-        l3_intensity = yomi.axis_penalties["L3"] + l3_flow_penalty
-        l3_score, l3_intensity = _clamp_score(l3_intensity)
 
         # ---- L4: 簡潔さ・くどさの排除 (Conciseness) ----
-        sate_hits = len(JA_P1_SATE_ITADAKU_RE.findall(doc.stripped_code_text))
-        sate_pen = 0.0
+        sate_matches = list(JA_P1_SATE_ITADAKU_RE.finditer(doc.stripped_code_text))
+        sate_hits = len(sate_matches)
         if sate_hits >= 2:
-            sate_pen = min(28.0, (sate_hits - 1) * 11.0)
-            all_findings.append(
-                SpanFinding(
-                    criterion_id="L4",
-                    rule_id="ja_sate_itadaku_overuse",
-                    label="『〜させていただく』の過剰使用",
-                    excerpt=f"『させていただく』系 {sate_hits}回",
-                    line=1,
-                    message="過剰なへりくだり表現が重なり、くどく回りくどいビジネス文章になっています。",
-                    suggestion="『〜いたします』『〜します』へ簡潔に直します。",
-                    severity="warning",
-                )
-            )
-        cushion_pen = min(20.0, (cushion_cnt - 1) * 8.0) if cushion_cnt >= 2 else 0.0
-        non_adj_pen = min(32.0, max(0, non_adj_overlap_pairs - 1) * 9.0) if non_adj_overlap_pairs >= 2 else 0.0
-        # Continuous information-density curve: penalizes low novel-information rate in longer docs
-        low_novelty_pen = 0.0
-        if len(doc.all_sentences) >= 8 and ja_res.novel_lemma_ratio < 0.62:
-            low_novelty_pen = min(18.0, (0.62 - ja_res.novel_lemma_ratio) * 75.0)
-            if ja_res.novel_lemma_ratio < 0.52:
+            for m in sate_matches[1:5]:
                 all_findings.append(
                     SpanFinding(
                         criterion_id="L4",
-                        rule_id="ja_low_information_novelty",
-                        label="文あたりの新規情報密度の低下（冗長傾向）",
-                        excerpt=f"新規語彙率 {ja_res.novel_lemma_ratio * 100:.0f}%",
-                        line=1,
-                        message="既出の語句・内容の言い換えが多く、文章全体の長さに対して新しい情報の密度が下がっています。",
-                        suggestion="重複する説明を整理し、要点と具体情報に引き締めます。",
-                        severity="info",
+                        rule_id="ja_sate_itadaku_overuse",
+                        label="『〜させていただく』の過剰使用",
+                        excerpt=m.group(0),
+                        line=doc.line_number_at(m.start()),
+                        message="過剰なへりくだり表現が重なり、くどく回りくどいビジネス文章になっています。",
+                        suggestion="『〜いたします』『〜します』へ簡潔に直します。",
+                        severity="warning",
                     )
                 )
-        l4_intensity = (
-            yomi.axis_penalties["L4"]
-            + (l4_counts.get("ja_redundant_able", 0) / norm_1k) * 11.0
-            + (l4_counts.get("ja_redundant_suru", 0) / norm_1k) * 6.0
-            + l4_counts.get("ja_tautology", 0) * 14.0
-            + (l4_counts.get("ja_wordy_phrases", 0) / norm_1k) * 7.0
-            + l4_counts.get("ja_contrast_template", 0) * 16.0
-            + l4_counts.get("ja_sycophancy", 0) * 30.0
-            + l4_counts.get("ja_meta_signpost", 0) * 20.0
-            + (l4_counts.get("ja_abstract_padding", 0) / norm_1k) * 9.0
-            + l4_counts.get("ja_stock_closing", 0) * 14.0
-            + sate_pen
-            + cushion_pen
-            + high_overlap_pairs * 14.0
-            + non_adj_pen
-            + low_novelty_pen
-        )
-        l4_score, l4_intensity = _clamp_score(l4_intensity)
+        if len(doc.all_sentences) >= 8 and ja_res.novel_lemma_ratio < 0.52:
+            all_findings.append(
+                SpanFinding(
+                    criterion_id="L4",
+                    rule_id="ja_low_information_novelty",
+                    label="文あたりの新規情報密度の低下（冗長傾向）",
+                    excerpt=f"新規語彙率 {ja_res.novel_lemma_ratio * 100:.0f}%",
+                    line=1,
+                    message="既出の語句・内容の言い換えが多く、文章全体の長さに対して新しい情報の密度が下がっています。",
+                    suggestion="重複する説明を整理し、要点と具体情報に引き締めます。",
+                    severity="info",
+                )
+            )
+
+        l1_findings_all = [f for f in all_findings if f.criterion_id == "L1"]
+        l2_findings_all = [f for f in all_findings if f.criterion_id == "L2"]
+        l3_findings_all = [f for f in all_findings if f.criterion_id == "L3"]
+        l4_findings_all = [f for f in all_findings if f.criterion_id == "L4"]
+
+        l1_score, l1_intensity, l1_sevs, l1_rate = score_axis_from_findings(l1_findings_all, doc.char_count)
+        l2_score, l2_intensity, l2_sevs, l2_rate = score_axis_from_findings(l2_findings_all, doc.char_count)
+        l3_score, l3_intensity, l3_sevs, l3_rate = score_axis_from_findings(l3_findings_all, doc.char_count)
+        l4_score, l4_intensity, l4_sevs, l4_rate = score_axis_from_findings(l4_findings_all, doc.char_count)
 
         criteria["L1"] = CriterionScore(
             criterion_id="L1",
@@ -690,11 +564,13 @@ def evaluate_document(
                 "mixed_heading_lang": mixed_heading_lang,
                 "yomiyasu_L1_hits": sum(
                     cnt for r, cnt in yomi.rule_counts.items()
-                    if r in ("metaphor_verb", "metaphor_label", "calque", "translated_term", "slop_vocabulary", "ai_phrase", "thin_evaluation", "katakana_term", "renyo_noun", "bold_not_rendered")
+                    if r in ("metaphor_verb", "calque", "translated_term", "slop_vocabulary", "ai_phrase", "thin_evaluation", "katakana_term", "renyo_noun", "bold_not_rendered")
                 ),
                 "vague_metaphor_hits": l1_counts.get("ja_vague_metaphor", 0) + yomi.rule_counts.get("metaphor_verb", 0),
+                "weighted_rate": l1_rate,
+                "severity_counts": l1_sevs,
             },
-            findings_count=sum(1 for f in all_findings if f.criterion_id == "L1"),
+            findings_count=len(l1_findings_all),
         )
         criteria["L2"] = CriterionScore(
             criterion_id="L2",
@@ -712,7 +588,6 @@ def evaluate_document(
             metrics={
                 "max_sentence_chars": ja_res.max_sentence_chars,
                 "mean_sentence_chars": ja_res.mean_sentence_chars,
-                "semi_overlong_ratio": ja_res.semi_overlong_sentence_ratio,
                 "overlong_sentences": ja_res.overlong_sentence_count,
                 "noun_no_chains": ja_res.noun_no_chain_count,
                 "compound_noun_chains": ja_res.compound_noun_chain_count,
@@ -720,9 +595,12 @@ def evaluate_document(
                 "max_same_ending_streak": ja_res.max_same_ending_streak,
                 "sentence_length_cv": sent_len_cv,
                 "sentence_mora_cv": ja_res.sentence_mora_cv,
+                "comma_per_100_chars": ja_res.comma_per_100_chars,
                 "style_mix_detected": ja_res.style_mix_detected,
+                "weighted_rate": l2_rate,
+                "severity_counts": l2_sevs,
             },
-            findings_count=sum(1 for f in all_findings if f.criterion_id == "L2"),
+            findings_count=len(l2_findings_all),
         )
         criteria["L3"] = CriterionScore(
             criterion_id="L3",
@@ -745,8 +623,10 @@ def evaluate_document(
                 "nominal_ending_ratio": ja_res.nominal_ending_ratio,
                 "bold_colon_items": doc.bold_colon_items,
                 "lists_per_1k": lists_per_1k,
+                "weighted_rate": l3_rate,
+                "severity_counts": l3_sevs,
             },
-            findings_count=sum(1 for f in all_findings if f.criterion_id == "L3"),
+            findings_count=len(l3_findings_all),
         )
         criteria["L4"] = CriterionScore(
             criterion_id="L4",
@@ -771,15 +651,17 @@ def evaluate_document(
                 "non_adjacent_redundant_pairs": non_adj_overlap_pairs,
                 "novel_lemma_ratio": ja_res.novel_lemma_ratio,
                 "adjacent_overlap_mean": mean_adj_overlap,
+                "weighted_rate": l4_rate,
+                "severity_counts": l4_sevs,
             },
-            findings_count=sum(1 for f in all_findings if f.criterion_id == "L4"),
+            findings_count=len(l4_findings_all),
         )
 
         # P1 and Gate are excluded from the core scoring profile; record style diagnostics only.
         p1_active = False
     else:
         # ------------------------------------------------------------------
-        # English Readability (minimal common L1-L4 layer)
+        # English Readability (minimal common L1-L4 layer, same unified rules)
         # ------------------------------------------------------------------
         en_l1_counts, en_l1_findings = _apply_rules(EN_L1_RULES, doc)
         en_l4_counts, en_l4_findings = _apply_rules(EN_L4_RULES, doc)
@@ -787,7 +669,6 @@ def evaluate_document(
         all_findings.extend(en_l4_findings)
 
         en_vocab_hits = en_l1_counts.get("en_excess_vocab", 0)
-        l1_score, l1_intensity = _clamp_score((en_vocab_hits / norm_1k) * 16.0)
 
         en_all_lens = [len(_EN_WORD_RE.findall(s)) for s in doc.all_sentences]
         en_overlong = sum(1 for n in en_all_lens if n >= 35)
@@ -805,25 +686,45 @@ def evaluate_document(
                     severity="warning",
                 )
             )
-        l2_score, l2_intensity = _clamp_score(en_overlong * 18.0)
 
         en_conn = sum(1 for s in doc.all_sentences if _EN_INIT_CONN_RE.match(s))
         en_conn_ratio = round(en_conn / max(len(doc.all_sentences), 1), 3)
-        l3_pen = max(0.0, en_conn_ratio - 0.25) * 90.0
+        if en_conn_ratio > 0.25 and len(doc.all_sentences) >= 4:
+            all_findings.append(
+                SpanFinding(
+                    criterion_id="L3",
+                    rule_id="en_excess_connectives",
+                    label="Heavy sentence-initial discourse markers",
+                    excerpt=f"{en_conn_ratio * 100:.0f}% of sentences",
+                    line=1,
+                    message="Frequent formulaic transitions make prose feel mechanical.",
+                    suggestion="Connect sentences directly without unnecessary discourse markers.",
+                    severity="warning",
+                )
+            )
         if doc.bold_colon_items >= 2:
-            l3_pen += min(28.0, bold_colon_per_1k * 5.0) * (0.4 if effective_genre == "tech" else 1.0)
-        if effective_genre in ("casual", "business_email") and len(doc.headings) >= 1:
-            l3_pen += min(25.0, len(doc.headings) * 12.0)
-        l3_score, l3_intensity = _clamp_score(l3_pen)
+            all_findings.append(
+                SpanFinding(
+                    criterion_id="L3",
+                    rule_id="bold_colon_list",
+                    label="Repeated bold-label bullet list",
+                    excerpt=f"{doc.bold_colon_items} items",
+                    line=1,
+                    message="Formulaic bold-colon bullets fragment flowing explanations.",
+                    suggestion="Use regular prose paragraphs where ideas connect.",
+                    severity="warning",
+                )
+            )
 
-        l4_pen = (
-            en_l4_counts.get("en_contrast_template", 0) * 18.0
-            + en_l4_counts.get("en_stock_framing", 0) * 14.0
-            + en_l4_counts.get("en_sycophancy", 0) * 32.0
-            + en_l4_counts.get("en_meta_padding", 0) * 18.0
-            + high_overlap_pairs * 14.0
-        )
-        l4_score, l4_intensity = _clamp_score(l4_pen)
+        en_l1_all = [f for f in all_findings if f.criterion_id == "L1"]
+        en_l2_all = [f for f in all_findings if f.criterion_id == "L2"]
+        en_l3_all = [f for f in all_findings if f.criterion_id == "L3"]
+        en_l4_all = [f for f in all_findings if f.criterion_id == "L4"]
+
+        l1_score, l1_intensity, en_l1_sevs, en_l1_rate = score_axis_from_findings(en_l1_all, doc.char_count)
+        l2_score, l2_intensity, en_l2_sevs, en_l2_rate = score_axis_from_findings(en_l2_all, doc.char_count)
+        l3_score, l3_intensity, en_l3_sevs, en_l3_rate = score_axis_from_findings(en_l3_all, doc.char_count)
+        l4_score, l4_intensity, en_l4_sevs, en_l4_rate = score_axis_from_findings(en_l4_all, doc.char_count)
 
         criteria["L1"] = CriterionScore(
             criterion_id="L1",
@@ -834,8 +735,8 @@ def evaluate_document(
             slop_intensity=l1_intensity,
             source="local",
             summary=_summarize_score(l1_score, "Word choice is direct and concrete.", "Abstract or ornate wording reduces clarity."),
-            metrics={"bloated_vocab_hits": en_vocab_hits},
-            findings_count=sum(1 for f in all_findings if f.criterion_id == "L1"),
+            metrics={"bloated_vocab_hits": en_vocab_hits, "weighted_rate": en_l1_rate, "severity_counts": en_l1_sevs},
+            findings_count=len(en_l1_all),
         )
         criteria["L2"] = CriterionScore(
             criterion_id="L2",
@@ -846,8 +747,8 @@ def evaluate_document(
             slop_intensity=l2_intensity,
             source="local",
             summary=_summarize_score(l2_score, "Sentence structures are concise and easy to parse.", "Overlong sentences increase parsing load."),
-            metrics={"max_sentence_words": en_max_words, "overlong_sentences": en_overlong},
-            findings_count=sum(1 for f in all_findings if f.criterion_id == "L2"),
+            metrics={"max_sentence_words": en_max_words, "overlong_sentences": en_overlong, "weighted_rate": en_l2_rate, "severity_counts": en_l2_sevs},
+            findings_count=len(en_l2_all),
         )
         criteria["L3"] = CriterionScore(
             criterion_id="L3",
@@ -858,8 +759,8 @@ def evaluate_document(
             slop_intensity=l3_intensity,
             source="local",
             summary=_summarize_score(l3_score, "Transitions and layout support smooth reading.", "Heavy discourse markers or fragmented formatting interrupt flow."),
-            metrics={"initial_connective_ratio": en_conn_ratio, "bold_colon_items": doc.bold_colon_items},
-            findings_count=sum(1 for f in all_findings if f.criterion_id == "L3"),
+            metrics={"initial_connective_ratio": en_conn_ratio, "bold_colon_items": doc.bold_colon_items, "weighted_rate": en_l3_rate, "severity_counts": en_l3_sevs},
+            findings_count=len(en_l3_all),
         )
         criteria["L4"] = CriterionScore(
             criterion_id="L4",
@@ -875,8 +776,10 @@ def evaluate_document(
                 "sycophancy_hits": en_l4_counts.get("en_sycophancy", 0),
                 "meta_padding_hits": en_l4_counts.get("en_meta_padding", 0),
                 "high_overlap_pairs": high_overlap_pairs,
+                "weighted_rate": en_l4_rate,
+                "severity_counts": en_l4_sevs,
             },
-            findings_count=sum(1 for f in all_findings if f.criterion_id == "L4"),
+            findings_count=len(en_l4_all),
         )
 
     diagnostic_signals: dict[str, Any] = {
@@ -917,7 +820,6 @@ def evaluate_document(
     return DocumentReport(
         doc_id=doc_id,
         language=lang,
-        genre=effective_genre,
         audience=audience,
         char_count=doc.char_count,
         prose_char_count=doc.prose_char_count,

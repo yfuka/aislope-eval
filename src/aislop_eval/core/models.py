@@ -6,7 +6,6 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
 Language = Literal["ja", "en"]
-Genre = Literal["general", "business", "business_email", "tech", "casual", "essay"]
 TaskType = Literal["generation", "revision"]
 Grade = Literal["good", "warn", "bad"]
 Severity = Literal["info", "warning", "high"]
@@ -28,7 +27,6 @@ class EvalTask:
 
     task_id: str
     prompt: str
-    genre: Genre = "general"
     subgenre: str = ""
     pair_group: str = ""
     audience: str = ""
@@ -104,7 +102,6 @@ class DocumentReport:
 
     doc_id: str
     language: Language
-    genre: Genre
     audience: str
     char_count: int
     prose_char_count: int
@@ -135,7 +132,6 @@ class DocumentReport:
         payload: dict[str, Any] = {
             "doc_id": self.doc_id,
             "language": self.language,
-            "genre": self.genre,
             "audience": self.audience,
             "char_count": self.char_count,
             "prose_char_count": self.prose_char_count,

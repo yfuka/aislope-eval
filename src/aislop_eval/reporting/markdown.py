@@ -109,7 +109,7 @@ def render_markdown_report(corpus: CorpusReport) -> str:
             [
                 f"## 文書レポート：`{doc.doc_id}`",
                 "",
-                f"- **言語**: `{doc.language}` / **想定ジャンル**: `{doc.genre}` / **文字数**: {doc.char_count}字（散文 {doc.prose_char_count}字・{doc.sentence_count}文）",
+                f"- **言語**: `{doc.language}` / **文字数**: {doc.char_count}字（散文 {doc.prose_char_count}字・{doc.sentence_count}文）",
                 f"- **補助診断（非減点）**: {diag_summary}",
                 "",
                 "| 区分 | ID | 評価軸 | スコア (0〜2) | 判定 | サマリー |",

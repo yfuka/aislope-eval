@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from aislop_eval.core.models import DocumentReport, Genre, SpanFinding, score_to_grade
+from aislop_eval.core.models import DocumentReport, SpanFinding, score_to_grade
 from aislop_eval.core.yomiyasu_adapter import check_revision_meaning_preservation
 from aislop_eval.llm.providers import (
     AutoOrProvider,
@@ -118,7 +118,6 @@ def apply_llm_judge_to_document(
     ambiguous attachment, missing prerequisite context).
     """
     user_prompt = (
-        f"【想定ジャンル】: {report.genre}\n"
         f"【元の依頼】: {task_prompt or '指定なし'}\n\n"
         "明確な意味的欠陥がある場合のみ、以下の極小JSON形式で最大5件返してください（問題なければ空配列）:\n"
         '{"issues": [{"axis": "L2", "severity": "minor または major", '
@@ -225,7 +224,6 @@ def judge_pairwise_position_swapped(
     text_b: str,
     config: JudgeConfig,
     *,
-    genre: str = "general",
     audience: str = "",
     task_prompt: str = "",
     llm_caller=call_llm_json,
@@ -234,7 +232,6 @@ def judge_pairwise_position_swapped(
 ) -> dict[str, Any]:
     def _build_prompt(s1: str, s2: str) -> str:
         return (
-            f"【想定ジャンル】: {genre}\n"
             f"【想定読者・場面】: {audience or '指定なし'}\n"
             f"【依頼内容】: {task_prompt or '指定なし'}\n\n"
             "出力JSON形式:\n"
@@ -301,12 +298,11 @@ def evaluate_revision_meaning_preservation(
     original_text: str,
     revised_text: str,
     *,
-    genre: Genre = "general",
     config: JudgeConfig | None = None,
     llm_caller=call_llm_json,
 ) -> dict[str, Any]:
     """Evaluate Before/After meaning preservation via vendored yomiyasu_diff + optional LLM gate."""
-    local_res = check_revision_meaning_preservation(original_text, revised_text, genre=genre)
+    local_res = check_revision_meaning_preservation(original_text, revised_text)
     payload: dict[str, Any] = {
         "passed": local_res.passed,
         "source": "local",
@@ -319,7 +315,6 @@ def evaluate_revision_meaning_preservation(
 
     risk_notes = "\n".join(f"- {r['message']}" for r in local_res.risks[:10]) or "（ローカル差分リスク検出なし）"
     user_prompt = (
-        f"【想定ジャンル】: {genre}\n"
         f"【ローカル差分検査 (yomiyasu_diff) の検出候補】:\n{risk_notes}\n\n"
         "出力JSON形式:\n"
         "{\n"

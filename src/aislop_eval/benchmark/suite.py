@@ -707,7 +707,6 @@ def run_benchmark_suite(
         if sample_items:
             sheet_md, sheet_key = generate_blind_human_sheet(
                 sample_items,
-                genre=first_task.genre,
                 audience=first_task.audience,
                 task_prompt=first_task.prompt,
                 seed=42,

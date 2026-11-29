@@ -1,8 +1,8 @@
 """Thread-safe adapter wrapping unmodified vendored nanaism/yomiyasu (MIT License).
 
-This module isolates all rule selection, genre-to-doc_type mapping, axis assignment
-(L1-L4), and revision meaning-preservation diff checks so that files under
-`aislop_eval/vendor/yomiyasu/` remain strictly unmodified.
+This module isolates all rule selection, axis assignment (L1-L4), and revision
+meaning-preservation diff checks so that files under `aislop_eval/vendor/yomiyasu/`
+remain strictly unmodified.
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
-from aislop_eval.core.models import Genre, Severity, SpanFinding
+from aislop_eval.core.models import Severity, SpanFinding
 
 _VENDOR_SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "vendor" / "yomiyasu" / "scripts"
 _LOAD_LOCK = threading.Lock()
@@ -60,14 +60,11 @@ def _get_yomiyasu_diff() -> ModuleType:
     return _DIFF_MOD
 
 
-# Genre -> yomiyasu doc_type mapping
-_GENRE_TO_DOC_TYPE: dict[str, str | None] = {
-    "business": "article",
-    "business_email": "mail",
-    "tech": "article",
-    "casual": "essay",
-    "essay": "essay",
-    "general": None,
+# Unified 3-tier severity weights (MQM-style integer weights).
+SEVERITY_WEIGHT: dict[Severity, int] = {
+    "high": 3,     # Major friction: -0.30 / 500 chars
+    "warning": 2,  # Moderate friction: -0.20 / 500 chars
+    "info": 1,     # Minor friction: -0.10 / 500 chars
 }
 
 
@@ -75,92 +72,69 @@ _GENRE_TO_DOC_TYPE: dict[str, str | None] = {
 class YomiyasuRuleSpec:
     criterion_id: str  # "L1", "L2", "L3", "L4"
     label: str
-    weight: float
     severity: Severity
     suggestion: str = ""
-    skip_genres: tuple[str, ...] = ()
-    genre_weight_scale: tuple[tuple[str, float], ...] = ()
 
-    def effective_weight(self, genre: str) -> float:
-        for g, scale in self.genre_weight_scale:
-            if g == genre:
-                return self.weight * scale
-        return self.weight
+    @property
+    def weight(self) -> int:
+        return SEVERITY_WEIGHT[self.severity]
 
 
-# Explicit rule mapping: keeps readability-relevant yomiyasu rules and maps them
-# cleanly onto L1-L4 without double-counting or importing house-style biases.
+# Explicit rule mapping: maps readability-relevant yomiyasu rules onto L1-L4
+# using only 3-tier severity (high=3 / warning=2 / info=1).
 YOMIYASU_RULE_MAP: dict[str, YomiyasuRuleSpec] = {
     # --- L1: 語句・表記の明瞭さ ---
     "metaphor_verb": YomiyasuRuleSpec(
         criterion_id="L1",
         label="曖昧な比喩動詞 (yomiyasu)",
-        weight=18.0,
         severity="high",
         suggestion="具体的な動作や状態を表す動詞に置き換えます。",
-    ),
-    "metaphor_label": YomiyasuRuleSpec(
-        criterion_id="L1",
-        label="抽象的・比喩的な見出し (yomiyasu)",
-        weight=7.0,
-        severity="info",
-        suggestion="内容がそのまま伝わる具体的な見出しにします。",
-        skip_genres=("tech", "essay", "casual"),
     ),
     "calque": YomiyasuRuleSpec(
         criterion_id="L1",
         label="英語直訳・翻訳調の語法 (yomiyasu)",
-        weight=13.0,
         severity="warning",
         suggestion="日本語で定着した自然な語句や具体的な表現に言い換えます。",
     ),
     "translated_term": YomiyasuRuleSpec(
         criterion_id="L1",
         label="英語の直訳語 (yomiyasu)",
-        weight=12.0,
         severity="warning",
         suggestion="実務で一般的な用語や平易な表現に直します。",
     ),
     "slop_vocabulary": YomiyasuRuleSpec(
         criterion_id="L1",
         label="誇張・AI定番語彙 (yomiyasu)",
-        weight=10.0,
         severity="warning",
         suggestion="大げさな修飾を外し、事実ベースの日用語にします。",
     ),
     "ai_phrase": YomiyasuRuleSpec(
         criterion_id="L1",
         label="抽象的なAI定型言い回し (yomiyasu)",
-        weight=8.0,
         severity="info",
         suggestion="具体例や実態に沿った自然な表現に置き換えます。",
     ),
     "thin_evaluation": YomiyasuRuleSpec(
         criterion_id="L1",
         label="中身の薄い評価表現 (yomiyasu)",
-        weight=7.0,
         severity="info",
         suggestion="何がどう良いのか具体的な根拠や数値で示します。",
     ),
     "katakana_term": YomiyasuRuleSpec(
         criterion_id="L1",
         label="意味がぼやけるカタカナ語 (yomiyasu)",
-        weight=5.0,
         severity="info",
         suggestion="文脈で不要なカタカナ語は具体的な日本語に言い換えます。",
-        genre_weight_scale=(("tech", 0.5),),
     ),
     "renyo_noun": YomiyasuRuleSpec(
         criterion_id="L1",
         label="不自然な連用形名詞 (yomiyasu)",
-        weight=5.0,
         severity="info",
         suggestion="自然な名詞や動詞表現（例：確認・修正など）に整えます。",
     ),
     "bold_not_rendered": YomiyasuRuleSpec(
         criterion_id="L1",
         label="太字記法の表示崩れ (yomiyasu)",
-        weight=8.0,
         severity="warning",
         suggestion="Markdownで正しく表示されるよう太字の前後を調整します。",
     ),
@@ -168,46 +142,36 @@ YOMIYASU_RULE_MAP: dict[str, YomiyasuRuleSpec] = {
     "sentence_end_repetition": YomiyasuRuleSpec(
         criterion_id="L2",
         label="同じ文末パターンの連続 (yomiyasu)",
-        weight=14.0,
         severity="warning",
         suggestion="動詞止めや複文への結合を適度に混ぜて単調さを避けます。",
-        skip_genres=("casual",),
     ),
     "pause_comma": YomiyasuRuleSpec(
         criterion_id="L2",
         label="短い主語・目的語直後の不自然な読点 (yomiyasu)",
-        weight=5.0,
         severity="info",
         suggestion="短い主語・目的語の直後の不要な読点を整理します。",
-        skip_genres=("casual",),
     ),
     "bare_verb_chain": YomiyasuRuleSpec(
         criterion_id="L2",
         label="主語・目的語が抜けた動詞連鎖 (yomiyasu)",
-        weight=8.0,
         severity="info",
         suggestion="誰が何をするのか補うか、文の構造を整理します。",
-        skip_genres=("casual", "essay"),
     ),
     "cleft_list_ending": YomiyasuRuleSpec(
         criterion_id="L2",
         label="述語のない列挙文末 (yomiyasu)",
-        weight=8.0,
         severity="info",
         suggestion="述語まで言い切る自然な文構造に整えます。",
     ),
     "fragment_run": YomiyasuRuleSpec(
         criterion_id="L2",
         label="細切れ短文の連続 (yomiyasu)",
-        weight=7.0,
         severity="info",
         suggestion="対象と評価を述語でつないで読みやすくします。",
-        skip_genres=("casual", "essay"),
     ),
     "copy_comma_noun": YomiyasuRuleSpec(
         criterion_id="L2",
         label="読点と名詞のぶつ切り構文 (yomiyasu)",
-        weight=6.0,
         severity="info",
         suggestion="文として自然な修飾・述語関係に直します。",
     ),
@@ -215,38 +179,30 @@ YOMIYASU_RULE_MAP: dict[str, YomiyasuRuleSpec] = {
     "bold_label_list": YomiyasuRuleSpec(
         criterion_id="L3",
         label="『太字見出し＋コロン』箇条書きの多用 (yomiyasu)",
-        weight=14.0,
-        severity="warning",
+        severity="high",
         suggestion="流れのある説明は散文にするか、不要な太字ラベルを外します。",
-        genre_weight_scale=(("tech", 0.4),),
     ),
     "excess_list": YomiyasuRuleSpec(
         criterion_id="L3",
         label="箇条書きへの過度な依存 (yomiyasu)",
-        weight=12.0,
         severity="warning",
         suggestion="文脈のつながりが必要な箇所は通常の段落でつなぎます。",
-        skip_genres=("tech",),
     ),
     "excess_bold": YomiyasuRuleSpec(
         criterion_id="L3",
         label="太字装飾の過剰使用 (yomiyasu)",
-        weight=8.0,
         severity="info",
         suggestion="本当に視線を集めたい要点だけに太字を絞ります。",
-        genre_weight_scale=(("tech", 0.5),),
     ),
     "heading_colon": YomiyasuRuleSpec(
         criterion_id="L3",
         label="見出しの『Xとは：Y』形式 (yomiyasu)",
-        weight=5.0,
         severity="info",
         suggestion="コロンを使わず自然な名詞句の見出しにします。",
     ),
     "short_summary_heading": YomiyasuRuleSpec(
         criterion_id="L3",
         label="短文での不要な『まとめ』見出し (yomiyasu)",
-        weight=5.0,
         severity="info",
         suggestion="単なる繰り返しならまとめ見出しごと省きます。",
     ),
@@ -254,70 +210,60 @@ YOMIYASU_RULE_MAP: dict[str, YomiyasuRuleSpec] = {
     "meta_filler": YomiyasuRuleSpec(
         criterion_id="L4",
         label="不要な前置き・愛想・定型結び (yomiyasu)",
-        weight=16.0,
         severity="warning",
         suggestion="前置きや定型結びを削り、本題から簡潔に書きます。",
     ),
     "negative_parallelism": YomiyasuRuleSpec(
         criterion_id="L4",
         label="過剰な否定対比構文 (yomiyasu)",
-        weight=13.0,
         severity="warning",
         suggestion="誤解訂正でなければ否定を外し、言いたい内容を直接述べます。",
     ),
     "negative_parallelism_density": YomiyasuRuleSpec(
         criterion_id="L4",
         label="否定対比構文の多用 (yomiyasu)",
-        weight=10.0,
         severity="warning",
         suggestion="言い切れる箇所は肯定文に揃えてくどさを減らします。",
     ),
     "say_hedge": YomiyasuRuleSpec(
         criterion_id="L4",
         label="回りくどい緩衝表現 (yomiyasu)",
-        weight=7.0,
         severity="info",
         suggestion="不要な『〜と言える』等を省いて簡潔に言い切ります。",
     ),
     "short_mochiron": YomiyasuRuleSpec(
         criterion_id="L4",
         label="不要な先回り表現『もちろん、』 (yomiyasu)",
-        weight=5.0,
         severity="info",
         suggestion="前置きとして不要なら『もちろん、』を外します。",
     ),
     "redundant_bracket": YomiyasuRuleSpec(
         criterion_id="L4",
         label="冗長な補足カッコ (yomiyasu)",
-        weight=7.0,
         severity="info",
         suggestion="同じ情報の繰り返しになっている補足カッコを整理します。",
     ),
     "instruction_residue": YomiyasuRuleSpec(
         criterion_id="L4",
         label="AI指示の名残・枠組み予告 (yomiyasu)",
-        weight=14.0,
         severity="warning",
         suggestion="書き方や除外のメタ予告を削り、本文だけを残します。",
     ),
     "meta_intro": YomiyasuRuleSpec(
         criterion_id="L4",
         label="不要な枠組み案内『本記事では』 (yomiyasu)",
-        weight=10.0,
         severity="info",
         suggestion="本文の繰り返し予告になっている場合は削って本題から入ります。",
     ),
     "count_declaration": YomiyasuRuleSpec(
         criterion_id="L4",
         label="数の定型宣言『ポイントは3つ』 (yomiyasu)",
-        weight=9.0,
         severity="info",
         suggestion="不要な前振り宣言を省き、直接中身を示します。",
     ),
     "summary_restatement": YomiyasuRuleSpec(
         criterion_id="L4",
         label="本文を繰り返すだけの締め『まとめると』 (yomiyasu)",
-        weight=9.0,
         severity="info",
         suggestion="新しい結論や次の行動がない単なる繰り返しなら削ります。",
     ),
@@ -326,6 +272,7 @@ YOMIYASU_RULE_MAP: dict[str, YomiyasuRuleSpec] = {
 # Rules recorded only as non-penalizing diagnostic signals (house-style preferences)
 DIAGNOSTIC_ONLY_RULES = frozenset(
     {
+        "metaphor_label",
         "emoji_prohibited",
         "trailing_colon",
         "dash_decoration",
@@ -344,21 +291,17 @@ class YomiyasuLintOutcome:
     tool_version: str = ""
     total_raw_candidates: int = 0
     findings: list[SpanFinding] = field(default_factory=list)
-    axis_penalties: dict[str, float] = field(
-        default_factory=lambda: {"L1": 0.0, "L2": 0.0, "L3": 0.0, "L4": 0.0}
-    )
     rule_counts: dict[str, int] = field(default_factory=dict)
     rule_lines: dict[str, set[int]] = field(default_factory=dict)
     rule_messages_by_line: dict[tuple[str, int], list[str]] = field(default_factory=dict)
     diagnostic_hits: dict[str, int] = field(default_factory=dict)
 
 
-def run_yomiyasu_lint(text: str, *, genre: Genre = "general") -> YomiyasuLintOutcome:
+def run_yomiyasu_lint(text: str) -> YomiyasuLintOutcome:
     """Run vendored yomiyasu_lint.lint_text safely and map selected hits to L1-L4."""
     mod = _get_yomiyasu_lint()
-    doc_type = _GENRE_TO_DOC_TYPE.get(genre, None)
     with _LINT_LOCK:
-        raw = mod.lint_text(text, doc_type=doc_type)
+        raw = mod.lint_text(text, doc_type=None)
 
     outcome = YomiyasuLintOutcome(
         tool_version=str(raw.get("tool_version", "")),
@@ -380,21 +323,10 @@ def run_yomiyasu_lint(text: str, *, genre: Genre = "general") -> YomiyasuLintOut
         if spec is None:
             outcome.diagnostic_hits[rule] = outcome.diagnostic_hits.get(rule, 0) + 1
             continue
-        if genre in spec.skip_genres:
-            outcome.diagnostic_hits[f"skipped:{rule}"] = (
-                outcome.diagnostic_hits.get(f"skipped:{rule}", 0) + 1
-            )
-            continue
 
         outcome.rule_counts[rule] = outcome.rule_counts.get(rule, 0) + 1
         outcome.rule_lines.setdefault(rule, set()).add(line_no)
         outcome.rule_messages_by_line.setdefault((rule, line_no), []).append(msg)
-
-        # Diminishing marginal penalty per repeated rule so one rule never overwhelms an axis.
-        hit_n = outcome.rule_counts[rule]
-        base_w = spec.effective_weight(genre)
-        decay = 1.0 if hit_n == 1 else (0.65 if hit_n == 2 else 0.4)
-        outcome.axis_penalties[spec.criterion_id] += base_w * decay
 
         if per_rule_emitted.get(rule, 0) < 4:
             per_rule_emitted[rule] = per_rule_emitted.get(rule, 0) + 1
@@ -446,14 +378,11 @@ class RevisionMeaningResult:
 def check_revision_meaning_preservation(
     original_text: str,
     revised_text: str,
-    *,
-    genre: Genre = "general",
 ) -> RevisionMeaningResult:
     """Run vendored yomiyasu_diff.diff safely to flag potential meaning alterations."""
     mod = _get_yomiyasu_diff()
-    doc_type = _GENRE_TO_DOC_TYPE.get(genre, None)
     with _DIFF_LOCK:
-        raw = mod.diff(original_text, revised_text, doc_type=doc_type)
+        raw = mod.diff(original_text, revised_text, doc_type=None)
         raw_risks = list(raw.get("meaning_risks") or [])
         formatted_risks: list[dict[str, Any]] = []
         for r in raw_risks:

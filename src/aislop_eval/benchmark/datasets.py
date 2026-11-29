@@ -175,7 +175,6 @@ def _parse_task_dict(obj: dict[str, Any], idx: int) -> EvalTask:
     return EvalTask(
         task_id=str(obj.get("id") or obj.get("task_id") or f"task_{idx:02d}"),
         prompt=str(obj["prompt"]),
-        genre=obj.get("genre", "general"),
         subgenre=str(obj.get("subgenre", "")),
         pair_group=str(obj.get("pair_group", "")),
         audience=str(obj.get("audience", "")),

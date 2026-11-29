@@ -28,7 +28,6 @@ from aislop_eval.core import (
     CriterionScore,
     DocumentReport,
     EvalTask,
-    Genre,
     Language,
     LeaderboardEntry,
     QualityGateResult,
@@ -76,7 +75,6 @@ __all__ = [
     "DocumentReport",
     "EvalTask",
     "GenerationResult",
-    "Genre",
     "JudgeConfig",
     "Language",
     "LeaderboardEntry",
@@ -124,7 +122,6 @@ def evaluate_text(
     *,
     doc_id: str = "doc_1",
     language: Language | None = None,
-    genre: Genre = "general",
     audience: str = "",
     task_prompt: str = "",
     must_include: list[str] | None = None,
@@ -134,7 +131,6 @@ def evaluate_text(
         text,
         doc_id=doc_id,
         language=language,
-        genre=genre,
         audience=audience,
         must_include=must_include,
     )
@@ -152,7 +148,6 @@ def evaluate_batch(
     texts: list[str] | list[dict[str, Any]],
     *,
     language: Language | None = None,
-    genre: Genre = "general",
     audience: str = "",
     task_prompt: str = "",
     judge_config: JudgeConfig | None = None,
@@ -166,7 +161,6 @@ def evaluate_batch(
                 {
                     "id": item.get("id", f"doc_{idx}"),
                     "text": item.get("text", ""),
-                    "genre": item.get("genre"),
                     "audience": item.get("audience"),
                     "prompt": item.get("prompt"),
                 }
@@ -174,7 +168,6 @@ def evaluate_batch(
     return evaluate_batch_records(
         records,
         language=language,
-        genre=genre,
         audience=audience,
         task_prompt=task_prompt,
         judge_config=judge_config,
@@ -188,7 +181,6 @@ def compare_texts(
     id_a: str = "Text_A",
     id_b: str = "Text_B",
     language: Language | None = None,
-    genre: Genre = "general",
     audience: str = "",
     task_prompt: str = "",
     judge_config: JudgeConfig | None = None,
@@ -197,7 +189,6 @@ def compare_texts(
     corpus = evaluate_batch_records(
         [{"id": id_a, "text": text_a}, {"id": id_b, "text": text_b}],
         language=language,
-        genre=genre,
         audience=audience,
         task_prompt=task_prompt,
         judge_config=judge_config,
@@ -207,7 +198,6 @@ def compare_texts(
         pw["meaning_preservation"] = evaluate_revision_meaning_preservation(
             text_a,
             text_b,
-            genre=genre,
             config=judge_config,
         )
     if judge_config is not None:
@@ -215,7 +205,6 @@ def compare_texts(
             text_a,
             text_b,
             judge_config,
-            genre=genre,
             audience=audience,
             task_prompt=task_prompt,
         )

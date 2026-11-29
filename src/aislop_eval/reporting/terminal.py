@@ -77,7 +77,6 @@ def render_terminal_report(corpus: CorpusReport, console: Console | None = None)
     if len(corpus.documents) >= 2:
         overview = Table(title="文書別 読みやすさスコア一覧 (0.0〜2.0: 高いほど読みやすい)", box=box.SIMPLE_HEAVY)
         overview.add_column("文書ID", style="bold")
-        overview.add_column("ジャンル", justify="center")
         overview.add_column("文字数", justify="right")
         all_cids: list[str] = []
         for d in corpus.documents:
@@ -88,7 +87,7 @@ def render_terminal_report(corpus: CorpusReport, console: Console | None = None)
             overview.add_column(cid, justify="right")
 
         for d in corpus.documents[:30]:
-            row = [d.doc_id, d.genre, str(d.char_count)]
+            row = [d.doc_id, str(d.char_count)]
             for cid in all_cids:
                 if cid in d.criteria:
                     cs = d.criteria[cid]
@@ -176,7 +175,7 @@ def _render_single_doc_terminal(doc: DocumentReport, con: Console) -> None:
     con.print(
         Panel(
             f"[bold]ID:[/bold] {doc.doc_id}  |  [bold]言語:[/bold] {doc.language}  |  "
-            f"[bold]ジャンル:[/bold] {doc.genre}  |  [bold]文字数:[/bold] {doc.char_count} "
+            f"[bold]文字数:[/bold] {doc.char_count} "
             f"(散文 {doc.prose_char_count}字 / {doc.sentence_count}文)\n"
             f"{diag_line}",
             title=f"[bold]読みやすさ評価レポート: {doc.doc_id}[/bold]",
@@ -366,7 +365,7 @@ def render_datasets_terminal(
         tbl.add_column("データセット名", style="bold cyan")
         tbl.add_column("言語", justify="center")
         tbl.add_column("課題数", justify="right")
-        tbl.add_column("対象ジャンルと設計意図")
+        tbl.add_column("概要・設計意図")
         for name, info in suites_meta.items():
             tbl.add_row(name, info["language"], str(info["count"]), info["description"])
         con.print(tbl)
@@ -384,7 +383,7 @@ def render_datasets_terminal(
         tbl.add_row(
             t.task_id,
             kind_label,
-            t.subgenre or t.genre,
+            t.subgenre or "-",
             short_p,
         )
     con.print(tbl)

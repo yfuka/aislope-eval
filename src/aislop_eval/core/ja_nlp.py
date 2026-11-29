@@ -670,7 +670,15 @@ def analyze_japanese_prose(
 
     content_total = noun_count + verb_adj_count
     noun_ratio = round(noun_count / content_total, 3) if content_total > 0 else 0.0
-    comma_count = stripped_code_text.count("、") + stripped_code_text.count("，")
+    # Compute comma density on prose text so headings/bullets do not dilute the denominator.
+    prose_joined = "".join(prose_sentences)
+    prose_non_ws_len = len(re.sub(r"\s+", "", prose_joined))
+    if prose_non_ws_len > 0:
+        comma_count = prose_joined.count("、") + prose_joined.count("，")
+        comma_denom = prose_non_ws_len
+    else:
+        comma_count = stripped_code_text.count("、") + stripped_code_text.count("，")
+        comma_denom = max(char_count, 1)
     sent_denom = max(len(structural_sentences), 1)
 
     # Coh-Metrix-style adjacent topic continuity within prose paragraphs (or all sentences fallback)
@@ -768,7 +776,7 @@ def analyze_japanese_prose(
         plain_ratio=plain_ratio,
         style_mix_detected=style_mix,
         doubled_particle_count=doubled_particle_count,
-        comma_per_100_chars=round(comma_count / max(char_count, 1) * 100.0, 2),
+        comma_per_100_chars=round(comma_count / max(comma_denom, 1) * 100.0, 2),
         pos_templates=pos_templates,
         content_lemmas_per_sent=content_lemmas_per_sent,
         findings=findings,

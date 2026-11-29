@@ -167,24 +167,6 @@ def evaluate_homogenization(
 
     pos_overlap, pos_compression = _pos_template_overlap_and_compression(docs)
 
-    unique_genres = {d.genre for d in docs}
-    genre_flattening = False
-    if len(unique_genres) >= 2:
-        polite_vals = [
-            float(d.diagnostic_signals["polite_ratio"])
-            for d in docs
-            if "polite_ratio" in d.diagnostic_signals
-        ]
-        u2_cvs = [
-            float(d.diagnostic_signals["sentence_length_cv"])
-            for d in docs
-            if "sentence_length_cv" in d.diagnostic_signals
-        ]
-        if len(polite_vals) >= 2 and max(polite_vals) - min(polite_vals) < 0.12 and min(polite_vals) >= 0.85:
-            genre_flattening = True
-        elif len(u2_cvs) >= 2 and max(u2_cvs) - min(u2_cvs) < 0.06:
-            genre_flattening = True
-
     intensity = 0.0
     if opener_sim_mean > 0.30:
         intensity += min(35.0, (opener_sim_mean - 0.30) * 70.0)
@@ -194,10 +176,8 @@ def evaluate_homogenization(
         intensity += min(25.0, (pos_overlap - 0.35) * 55.0)
     if distinct_2 < 0.72:
         intensity += min(25.0, (0.72 - distinct_2) * 65.0)
-    if len(unique_genres) == 1 and content_cosine > 0.55:
+    if content_cosine > 0.55:
         intensity += min(20.0, (content_cosine - 0.55) * 50.0)
-    if genre_flattening:
-        intensity += 25.0
 
     clamped = round(min(100.0, max(0.0, intensity)), 1)
     rubric_score = round(max(0.0, 2.0 * (1.0 - clamped / 100.0)), 2)
@@ -209,8 +189,6 @@ def evaluate_homogenization(
         "pos_compression_ratio": pos_compression,
         "distinct_bigram_ratio": distinct_2,
         "content_tfidf_cosine": content_cosine,
-        "distinct_genres_evaluated": len(unique_genres),
-        "genre_flattening_detected": genre_flattening,
     }
 
     if rubric_score >= 1.5:
@@ -218,7 +196,7 @@ def evaluate_homogenization(
     elif rubric_score >= 0.8:
         summary = "複数出力間で書き出しや文の骨格・言い回しにやや似通いが見られます。"
     else:
-        summary = "強い『金太郎飴感』があります（書き出しの固定化、構文反復、またはジャンル間の文体平坦化）。"
+        summary = "強い『金太郎飴感』があります（書き出しの固定化や構文・語彙の反復）。"
 
     criterion = CriterionScore(
         criterion_id="U4",

@@ -363,7 +363,6 @@ def run_generation_benchmark(
                 gen_res.text,
                 doc_id=job.doc_id,
                 language=job.task.language,
-                genre=job.task.genre,
                 audience=job.task.audience,
                 must_include=job.task.must_include,
                 min_chars=job.task.min_chars,
@@ -378,12 +377,16 @@ def run_generation_benchmark(
                 "task_type": job.task.task_type,
                 "pair_group": job.task.pair_group,
                 "trial": job.trial_idx,
+                "prompt": job.task.prompt,
+                "text": gen_res.text,
                 "temperature": gen_res.temperature,
                 "inference_params": gen_res.inference_params,
                 "latency_ms": gen_res.latency_ms,
                 "timestamp_utc": gen_res.timestamp_utc,
                 "usage": gen_res.usage,
             }
+            if job.task.source_text.strip():
+                doc_rep.generation_meta["source_text"] = job.task.source_text
 
             if judge_config is not None:
                 if _should_stop():
@@ -401,13 +404,11 @@ def run_generation_benchmark(
                     job.task.source_text,
                     doc_id=f"{job.doc_id}#source",
                     language=job.task.language,
-                    genre=job.task.genre,
                 )
                 # Record local yomiyasu_diff meaning-shift diagnostics as reference only (no hard gate).
                 mp_res = evaluate_revision_meaning_preservation(
                     job.task.source_text,
                     gen_res.text,
-                    genre=job.task.genre,
                     config=None,
                 )
                 doc_rep.generation_meta["meaning_preservation"] = mp_res
@@ -430,7 +431,6 @@ def run_generation_benchmark(
                 "task_type": job.task.task_type,
                 "pair_group": job.task.pair_group,
                 "trial": job.trial_idx,
-                "genre": job.task.genre,
                 "audience": job.task.audience,
                 "prompt": job.task.prompt,
                 "text": gen_res.text,

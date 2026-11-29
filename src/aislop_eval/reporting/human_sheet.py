@@ -8,7 +8,6 @@ import random
 def generate_blind_human_sheet(
     items: list[tuple[str, str]],
     *,
-    genre: str = "general",
     audience: str = "",
     task_prompt: str = "",
     seed: int | None = None,
@@ -27,7 +26,6 @@ def generate_blind_human_sheet(
         "- 1つの問題箇所を複数軸で二重に減点せず、最も当てはまる1軸だけに抜粋と理由を記録してください。",
         "",
         "### 前提となる課題設定",
-        f"- **ジャンル**: `{genre}`",
         f"- **元の依頼・目的**: {task_prompt or '（記入してください）'}",
         "",
         "---",
