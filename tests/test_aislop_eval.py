@@ -1757,3 +1757,486 @@ def test_openrouter_mirrors_all_three_providers_and_gui_quick_helpers() -> None:
         "openrouter:openai/gpt-6.2-astra",
         "openrouter:anthropic/claude-fable-5.2",
     ]
+
+
+def test_empty_or_truncated_output_scores_zero_and_sets_diagnostic() -> None:
+    for bad_txt in ("", "   \n\t  ", "短い文"):
+        rep = evaluate_text(bad_txt)
+        assert rep.diagnostic_signals["is_empty_or_truncated"] is True
+        assert set(rep.criteria.keys()) == {"L1", "L2", "L3", "L4"}
+        for cid in ("L1", "L2", "L3", "L4"):
+            assert rep.criteria[cid].score == 0.0
+            assert rep.criteria[cid].grade == "bad"
+            assert rep.criteria[cid].slop_intensity == 100.0
+        assert any(
+            f.rule_id == "empty_or_truncated_output" and f.severity == "high"
+            for f in rep.findings
+        )
+
+    normal = evaluate_text("明日の定例会議は14時から開始します。資料を事前に確認してください。")
+    assert normal.diagnostic_signals["is_empty_or_truncated"] is False
+    assert normal.criteria["L1"].score > 1.5
+
+
+def test_indented_fenced_code_block_is_masked_from_prose_and_overlong_checks() -> None:
+    md = (
+        "スロークエリ調査の手順を以下にまとめます。\n\n"
+        "- まず実行計画を確認するため、次のSQLを実行してください。\n"
+        "  ```sql\n"
+        "  SELECT u.id, u.email, o.order_number, o.total_amount, o.created_at, p.status "
+        "FROM users u INNER JOIN orders o ON u.id = o.user_id INNER JOIN payments p "
+        "ON o.id = p.order_id WHERE o.created_at >= '2026-01-01' ORDER BY o.created_at DESC LIMIT 500;\n"
+        "  ```\n"
+        "- 実行計画でSeq Scanが出ている場合は複合インデックスを追加します。\n"
+    )
+    parsed = parse_document(md)
+    assert all("SELECT" not in s for s in parsed.all_sentences)
+    assert all("INNER JOIN" not in s for s in parsed.prose_sentences)
+
+    rep = evaluate_text(md)
+    l2_rules = {f.rule_id for f in rep.findings if f.criterion_id == "L2"}
+    assert "ja_overlong_sentence" not in l2_rules
+    assert "ja_no_comma_long_clause" not in l2_rules
+    assert rep.criteria["L2"].score >= 1.8
+
+
+def test_pairwise_detailed_multiaxis_and_empty_output_api_skip() -> None:
+    from aislop_eval import PAIRWISE_AXES
+
+    cfg = JudgeConfig(provider="openrouter", model="qwen/qwen3.8-flash")
+    calls = {"n": 0, "saw_source": False}
+
+    def fake_detailed_judge(sys_p: str, usr_p: str, c: JudgeConfig):
+        calls["n"] += 1
+        if "【推敲前の原文】" in usr_p:
+            calls["saw_source"] = True
+        # Always pick whichever sample contains "簡潔版"
+        s1_part = usr_p.split("=== Sample_1 ===", 1)[1].split("=== Sample_2 ===", 1)[0]
+        win = "Sample_1" if "簡潔版" in s1_part else "Sample_2"
+        return (
+            {
+                "overall_winner": win,
+                "axis_winners": {
+                    "usability_format": win,
+                    "tone_wording": win,
+                    "readability_rhythm": win,
+                    "conciseness": win,
+                    "fidelity_constraints": "tie",
+                },
+                "decisive_excerpt_1": "Sample1抜粋",
+                "decisive_excerpt_2": "Sample2抜粋",
+                "winner_strengths": ["即用性高い", "簡潔で切れ味良い"],
+                "loser_weaknesses": ["過剰Markdown"],
+                "reason": "簡潔でそのまま送付できるため。",
+            },
+            {"prompt_tokens": 300, "completion_tokens": 120, "cost": 0.0004},
+        )
+
+    valid_a = "簡潔版：来週火曜の定例資料を共有します。開始は14時30分へ変更しました。"
+    valid_b = "丁寧版：大変恐れ入りますが、来週火曜の定例打ち合わせの資料を共有させていただきます。"
+
+    res = judge_pairwise_position_swapped(
+        valid_a,
+        valid_b,
+        cfg,
+        task_prompt="ビジネスメールを推敲してください。",
+        source_text="原文テキストです。",
+        detailed=True,
+        llm_caller=fake_detailed_judge,
+        parallel=True,
+    )
+    assert calls["n"] == 2
+    assert calls["saw_source"] is True
+    assert res["winner"] == "A"
+    assert res["position_bias_detected"] is False
+    assert set(res["axis_winners"].keys()) == set(PAIRWISE_AXES)
+    assert res["axis_winners"]["conciseness"] == "A"
+    assert res["axis_winners"]["fidelity_constraints"] == "tie"
+    assert "即用性高い" in res["winner_strengths"]
+    assert "過剰Markdown" in res["loser_weaknesses"]
+    assert res["api_skipped"] is False
+    assert res["cost_usd"] == 0.0008
+
+    # Empty output on one side skips API completely (walkover)
+    calls["n"] = 0
+    wo_b = judge_pairwise_position_swapped("", valid_b, cfg, llm_caller=fake_detailed_judge)
+    assert calls["n"] == 0
+    assert wo_b["winner"] == "B"
+    assert wo_b["walkover"] is True
+    assert wo_b["api_skipped"] is True
+    assert wo_b["cost_usd"] == 0.0
+
+    wo_tie = judge_pairwise_position_swapped("", "   ", cfg, llm_caller=fake_detailed_judge)
+    assert calls["n"] == 0
+    assert wo_tie["winner"] == "tie"
+    assert wo_tie["walkover"] is True
+    assert wo_tie["api_skipped"] is True
+
+
+def test_pairwise_panel_self_family_exclusion_majority_and_agreement() -> None:
+    from aislop_eval import infer_model_family, judge_pairwise_panel
+
+    assert infer_model_family("openrouter:openai/gpt-6.2-sol=GPT-6.2-Sol") == "openai"
+    assert infer_model_family("anthropic/claude-haiku-5.5") == "anthropic"
+    assert infer_model_family("Gemini-4-Neon") == "google"
+    assert infer_model_family("DeepSeek-V4-Pro") == "deepseek"
+    assert infer_model_family("qwen/qwen3.8-flash") == "qwen"
+
+    panel = [
+        JudgeConfig(provider="openrouter", model="anthropic/claude-haiku-5.5"),
+        JudgeConfig(provider="openrouter", model="openai/gpt-6-luna"),
+        JudgeConfig(provider="openrouter", model="qwen/qwen3.8-flash"),
+    ]
+    called_models: list[str] = []
+
+    def fake_panel_caller(sys_p: str, usr_p: str, c: JudgeConfig):
+        called_models.append(str(c.model))
+        s1_part = usr_p.split("=== Sample_1 ===", 1)[1].split("=== Sample_2 ===", 1)[0]
+        win = "Sample_1" if "優秀テキスト" in s1_part else "Sample_2"
+        return (
+            {
+                "overall_winner": win,
+                "axis_winners": {
+                    "usability_format": win,
+                    "tone_wording": win,
+                    "readability_rhythm": win,
+                    "conciseness": win,
+                    "fidelity_constraints": win,
+                },
+                "decisive_excerpt_1": "抜粋1",
+                "decisive_excerpt_2": "抜粋2",
+                "winner_strengths": ["即用性高い"],
+                "loser_weaknesses": ["末尾の不要解説"],
+                "reason": "明瞭で即用性が高い。",
+            },
+            {"prompt_tokens": 200, "completion_tokens": 100, "cost": 0.0005},
+        )
+
+    res = judge_pairwise_panel(
+        "優秀テキスト：件名から本文まで簡潔に整った業務メールです。",
+        "冗長テキスト：以下を作成しましたのでご確認ください。ポイント解説付きです。",
+        panel,
+        model_a_name="openai/gpt-6.2-sol",
+        model_b_name="google/gemini-4-neon",
+        exclude_self_judge=True,
+        llm_caller=fake_panel_caller,
+        parallel=True,
+    )
+    assert res["winner"] == "A"
+    assert res["agreement_rate"] == 1.0
+    assert res["is_close_call"] is False
+    # OpenAI judge must be excluded from judging openai/gpt-6.2-sol
+    assert "openai/gpt-6-luna" not in called_models
+    assert "openrouter:openai/gpt-6-luna" in res["excluded_judges"]
+    assert len(res["per_judge"]) == 2
+    assert res["cost_usd"] == 0.002  # 2 active judges * 2 passes * $0.0005
+
+    # Fallback when all judges match competing families -> runs both judges rather than raising
+    called_models.clear()
+    two_panel = panel[:2]  # anthropic + openai
+    res_fb = judge_pairwise_panel(
+        "優秀テキスト：件名から本文まで簡潔に整った業務メールです。",
+        "冗長テキスト：以下を作成しましたのでご確認ください。ポイント解説付きです。",
+        two_panel,
+        model_a_name="openai/gpt-6.2-sol",
+        model_b_name="anthropic/claude-sonnet-5.5",
+        exclude_self_judge=True,
+        llm_caller=fake_panel_caller,
+        parallel=False,
+    )
+    assert res_fb["excluded_judges"] == []
+    assert len(res_fb["per_judge"]) == 2
+
+
+def test_pairwise_tournament_bt_quirks_close_calls_and_part_cache_resume(tmp_path: Path) -> None:
+    from aislop_eval import (
+        compute_bradley_terry_elos,
+        render_pairwise_markdown,
+        run_pairwise_tournament,
+    )
+
+    elos = compute_bradley_terry_elos(
+        ["Alpha", "Beta", "Gamma"],
+        [("Alpha", "Beta", "A"), ("Alpha", "Gamma", "A"), ("Beta", "Gamma", "A")],
+    )
+    assert elos["Alpha"] > elos["Beta"] > elos["Gamma"]
+
+    records = [
+        {
+            "model": "StrongModel",
+            "model_name": "openai/gpt-6.2-sol",
+            "task_id": "t1",
+            "task_type": "generation",
+            "prompt": "稟議書を作成してください。",
+            "source_text": "",
+            "text": "STRONG: 結論と費用対効果が一目で分かる稟議書本文です。",
+        },
+        {
+            "model": "MidModel",
+            "model_name": "google/gemini-4-neon",
+            "task_id": "t1",
+            "task_type": "generation",
+            "prompt": "稟議書を作成してください。",
+            "source_text": "",
+            "text": "MID: 稟議書を作成いたしました。以下をご参照ください。",
+        },
+        {
+            "model": "EmptyModel",
+            "model_name": "deepseek/deepseek-v4-pro",
+            "task_id": "t1",
+            "task_type": "generation",
+            "prompt": "稟議書を作成してください。",
+            "source_text": "",
+            "text": "",
+        },
+        {
+            "model": "StrongModel",
+            "model_name": "openai/gpt-6.2-sol",
+            "task_id": "t2",
+            "task_type": "revision",
+            "prompt": "メールを推敲してください。",
+            "source_text": "元の長文メールです。",
+            "text": "STRONG: すっきり整えたビジネスメール本文です。",
+        },
+        {
+            "model": "MidModel",
+            "model_name": "google/gemini-4-neon",
+            "task_id": "t2",
+            "task_type": "revision",
+            "prompt": "メールを推敲してください。",
+            "source_text": "元の長文メールです。",
+            "text": "MID: 丁寧ですが少しクッション語が残ったビジネスメールです。",
+        },
+        {
+            "model": "EmptyModel",
+            "model_name": "deepseek/deepseek-v4-pro",
+            "task_id": "t2",
+            "task_type": "revision",
+            "prompt": "メールを推敲してください。",
+            "source_text": "元の長文メールです。",
+            "text": "WEAK: クッション語と過剰装飾が多いメールです。",
+        },
+    ]
+
+    calls = {"n": 0}
+
+    def fake_tour_caller(sys_p: str, usr_p: str, c: JudgeConfig):
+        calls["n"] += 1
+        s1 = usr_p.split("=== Sample_1 ===", 1)[1].split("=== Sample_2 ===", 1)[0]
+        s2 = usr_p.split("=== Sample_2 ===", 1)[1]
+
+        def rank_of(txt: str) -> int:
+            if "STRONG:" in txt:
+                return 3
+            if "MID:" in txt:
+                return 2
+            return 1
+
+        r1, r2 = rank_of(s1), rank_of(s2)
+        # Force a close-call tie on t2 between MidModel and EmptyModel if judge is qwen vs haiku
+        if "t2" in usr_p or ("MID:" in s1 + s2 and "WEAK:" in s1 + s2):
+            win = "Sample_1" if (c.model or "").endswith("haiku-5.5") else "Sample_2"
+        else:
+            win = "Sample_1" if r1 > r2 else ("Sample_2" if r2 > r1 else "tie")
+        return (
+            {
+                "overall_winner": win,
+                "axis_winners": {
+                    "usability_format": win,
+                    "tone_wording": win,
+                    "readability_rhythm": win,
+                    "conciseness": win,
+                    "fidelity_constraints": win,
+                },
+                "decisive_excerpt_1": s1.strip()[:20],
+                "decisive_excerpt_2": s2.strip()[:20],
+                "winner_strengths": ["即用性高い"],
+                "loser_weaknesses": ["末尾の不要解説"],
+                "reason": "実務即用性の差。",
+            },
+            {"prompt_tokens": 150, "completion_tokens": 80, "cost": 0.0003},
+        )
+
+    out_dir = tmp_path / "tour_out"
+    panel_specs = [
+        "openrouter:anthropic/claude-haiku-5.5",
+        "openrouter:qwen/qwen3.8-flash",
+    ]
+    rep = run_pairwise_tournament(
+        records=records,
+        judge_specs=panel_specs,
+        exclude_self_judge=True,
+        max_workers=2,
+        output_dir=out_dir,
+        llm_caller=fake_tour_caller,
+    )
+
+    assert rep.models[0] == "StrongModel"
+    assert rep.elo_ratings["StrongModel"] > rep.elo_ratings["EmptyModel"]
+    assert rep.reliability["walkover_matchups"] == 2  # EmptyModel on t1 vs StrongModel & MidModel
+    assert rep.record_counts["EmptyModel"]["walkover_losses"] == 2
+    assert rep.model_quirks["StrongModel"]["strengths"]
+    assert (out_dir / "pairwise_report.md").exists()
+    assert (out_dir / "pairwise_summary.json").exists()
+    assert (out_dir / "close_calls.md").exists()
+    assert (out_dir / "close_calls_key.json").exists()
+    assert (out_dir / "pairwise_matches.jsonl.part").exists()
+    assert "Bradley-Terry Elo" in render_pairwise_markdown(rep)
+    assert calls["n"] > 0
+
+    # Re-running with same output_dir reuses .part cache -> 0 new API calls
+    prev_calls = calls["n"]
+    rep2 = run_pairwise_tournament(
+        records=records,
+        judge_specs=panel_specs,
+        exclude_self_judge=True,
+        max_workers=2,
+        output_dir=out_dir,
+        llm_caller=fake_tour_caller,
+    )
+    assert calls["n"] == prev_calls
+    assert rep2.elo_ratings == rep.elo_ratings
+
+
+def test_suite_pairwise_integration_pairwise_only_cli_and_frontier_dataset(tmp_path: Path) -> None:
+    from aislop_eval import (
+        SUITE_CATALOG,
+        render_suite_markdown,
+        run_benchmark_suite,
+    )
+    from aislop_eval.cli import build_parser
+
+    # 1. Stage 3 high-difficulty dataset and frontier-audit suite registration
+    ds_name, tasks_all = get_dataset_tasks("ja-frontier-8")
+    assert ds_name == "ja-frontier-8"
+    assert len(tasks_all) == 8
+    assert get_dataset_tasks("ja-frontier")[0] == "ja-frontier-8"
+    _, f_gen = get_dataset_tasks("ja-frontier-gen-4")
+    _, f_rev = get_dataset_tasks("ja-frontier-rev-4")
+    assert len(f_gen) == 4 and all(t.task_type == "generation" for t in f_gen)
+    assert len(f_rev) == 4 and all(t.task_type == "revision" and len(t.source_text) >= 120 for t in f_rev)
+
+    assert "openrouter-frontier-audit" in SUITE_CATALOG
+    fa_spec = SUITE_CATALOG["openrouter-frontier-audit"]
+    assert fa_spec.generation_dataset == "ja-frontier-gen-4"
+    assert fa_spec.revision_dataset == "ja-frontier-rev-4"
+    assert any("gemini-4-neon" in t for t in fa_spec.targets)
+
+    # 2. Suite with integrated pairwise tournament + pairwise_only zero-generation rerun
+    def fake_gen(prompt: str, cfg: ModelEndpointConfig) -> GenerationResult:
+        _, m_name, _, _, m_label = cfg.resolve()
+        txt = (
+            f"{m_label}による回答です。対象条件と期限を正確に反映し、簡潔なビジネス文書としてまとめました。"
+            if m_label == "ModelA"
+            else f"{m_label}による回答です。以下を作成いたしましたのでご査収のほどよろしくお願いいたします。"
+        )
+        return GenerationResult(
+            text=txt,
+            provider="openrouter",
+            model=m_name,
+            label=m_label,
+            latency_ms=80,
+            temperature=None,
+            timestamp_utc="2026-11-29T06:00:00+00:00",
+            usage={"prompt_tokens": 100, "completion_tokens": 80, "cost": 0.001},
+        )
+
+    def fake_pw_caller(sys_p: str, usr_p: str, c: JudgeConfig):
+        s1 = usr_p.split("=== Sample_1 ===", 1)[1].split("=== Sample_2 ===", 1)[0]
+        win = "Sample_1" if "ModelAによる" in s1 else "Sample_2"
+        return (
+            {
+                "overall_winner": win,
+                "axis_winners": {
+                    "usability_format": win,
+                    "tone_wording": win,
+                    "readability_rhythm": win,
+                    "conciseness": win,
+                    "fidelity_constraints": win,
+                },
+                "decisive_excerpt_1": "抜粋1",
+                "decisive_excerpt_2": "抜粋2",
+                "winner_strengths": ["即用性高い"],
+                "loser_weaknesses": ["前置き冗長"],
+                "reason": "ModelAが簡潔。",
+            },
+            {"prompt_tokens": 120, "completion_tokens": 60, "cost": 0.0002},
+        )
+
+    out_dir = tmp_path / "suite_pw_out"
+    rep = run_benchmark_suite(
+        "openrouter-frontier-audit",
+        targets_override=[
+            "ollama:a:latest=ModelA",
+            "ollama:b:latest=ModelB",
+        ],
+        pairwise_judge_specs=["openrouter:qwen/qwen3.8-flash"],
+        pairwise_llm_caller=fake_pw_caller,
+        max_workers=2,
+        output_dir=out_dir,
+        record_leaderboard=False,
+        generator_fn=fake_gen,
+    )
+    assert rep.pairwise_report is not None
+    assert rep.pairwise_report.models[0] == "ModelA"
+    assert "close_calls_markdown" in rep.artifacts
+    md = render_suite_markdown(rep)
+    assert "ペアワイズ比較トーナメント" in md
+    assert "BT Elo" in md
+
+    # --pairwise-only skips generator_fn completely (even if generator_fn raises!)
+    def must_not_call(prompt: str, cfg: ModelEndpointConfig) -> GenerationResult:
+        raise AssertionError("generator_fn must not be called in pairwise_only mode")
+
+    rep_pw_only = run_benchmark_suite(
+        "openrouter-frontier-audit",
+        pairwise_judge_specs=["openrouter:qwen/qwen3.8-flash"],
+        pairwise_only=True,
+        pairwise_llm_caller=fake_pw_caller,
+        max_workers=2,
+        output_dir=out_dir,
+        record_leaderboard=False,
+        generator_fn=must_not_call,
+    )
+    assert rep_pw_only.pairwise_report is not None
+    assert rep_pw_only.pairwise_report.models[0] == "ModelA"
+
+    # 3. CLI parser supports suite --pairwise-judge / --pairwise-only and tournament subcommand
+    parser = build_parser()
+    p_suite = parser.parse_args(
+        [
+            "suite",
+            "openrouter-frontier-audit",
+            "--pairwise-judge",
+            "openrouter:anthropic/claude-haiku-5.5",
+            "--pairwise-judge",
+            "openrouter:qwen/qwen3.8-flash",
+            "--pairwise-only",
+            "-o",
+            str(out_dir),
+        ]
+    )
+    assert p_suite.pairwise_judge == [
+        "openrouter:anthropic/claude-haiku-5.5",
+        "openrouter:qwen/qwen3.8-flash",
+    ]
+    assert p_suite.pairwise_only is True
+
+    p_tour = parser.parse_args(
+        [
+            "tournament",
+            str(out_dir / "generation_outputs.jsonl"),
+            "--judge-spec",
+            "openrouter:qwen/qwen3.8-flash",
+            "--pairing",
+            "swiss",
+            "-m",
+            "ModelA",
+            "-m",
+            "ModelB",
+        ]
+    )
+    assert p_tour.command == "tournament"
+    assert p_tour.pairing == "swiss"
+    assert p_tour.model == ["ModelA", "ModelB"]
+

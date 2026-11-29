@@ -117,6 +117,104 @@ def _apply_rules(
     return counts, findings
 
 
+MIN_VALID_DOC_CHARS = 10
+
+
+def _build_empty_or_truncated_report(
+    doc: ParsedDocument,
+    *,
+    doc_id: str,
+) -> DocumentReport:
+    """Return a 0.0-scored report when output is empty or truncated (< MIN_VALID_DOC_CHARS)."""
+    lang = doc.language
+    raw_excerpt = doc.raw_text.strip()[:40] or "(空出力)"
+    finding = SpanFinding(
+        criterion_id="L1",
+        rule_id="empty_or_truncated_output",
+        label="空出力・極短文（評価不能）",
+        excerpt=raw_excerpt,
+        line=1,
+        message=(
+            f"出力本文が極端に短いか空です（非空白 {doc.char_count} 文字 < {MIN_VALID_DOC_CHARS} 文字）。"
+            "思考トークン枯渇・API中断・応答失敗の可能性があります。"
+        ),
+        suggestion="max_tokens の引き上げや推論トークン制限の見直しを行ってください。",
+        severity="high",
+    )
+
+    axis_names = (
+        {
+            "L1": "語句・言葉遣いの明瞭さ",
+            "L2": "文構造・リズムの読みやすさ",
+            "L3": "つながり・流れ",
+            "L4": "簡潔さ",
+        }
+        if lang == "ja"
+        else {
+            "L1": "語句・表記の明瞭さ (Lexical Clarity)",
+            "L2": "文構造の読みやすさ (Syntactic Clarity)",
+            "L3": "つながり・流れ (Cohesion & Flow)",
+            "L4": "簡潔さ (Conciseness)",
+        }
+    )
+    criteria: dict[str, CriterionScore] = {}
+    for cid in ("L1", "L2", "L3", "L4"):
+        criteria[cid] = CriterionScore(
+            criterion_id=cid,
+            name=axis_names[cid],
+            scope="core",
+            score=0.0,
+            grade="bad",
+            slop_intensity=100.0,
+            source="local",
+            summary="空出力または極短文のため評価不能（0.0点扱い）です。",
+            metrics={
+                "is_empty_or_truncated": True,
+                "char_count": doc.char_count,
+                "weighted_rate": 20.0,
+                "severity_counts": {"high": 1 if cid == "L1" else 0, "warning": 0, "info": 0},
+            },
+            findings_count=1 if cid == "L1" else 0,
+        )
+
+    diagnostic_signals: dict[str, Any] = {
+        "is_empty_or_truncated": True,
+        "sentence_length_mean": 0.0,
+        "sentence_length_cv": 0.0,
+        "paragraph_sent_cv": 0.0,
+        "lexical_mattr": 0.0,
+        "em_dash_count": doc.em_dash_count,
+        "emoji_count": doc.emoji_count,
+        "headings_per_1k": 0.0,
+        "lists_per_1k": 0.0,
+    }
+    raw_metrics: dict[str, Any] = {
+        "headings_count": len(doc.headings),
+        "bullet_items_count": len(doc.bullet_items),
+        "numbered_items_count": len(doc.numbered_items),
+        "bold_spans_count": len(doc.bold_spans),
+        "bold_colon_items_count": doc.bold_colon_items,
+        "em_dash_count": doc.em_dash_count,
+        "emoji_count": doc.emoji_count,
+        "pos_templates": [],
+        "first_sentence": doc.prose_sentences[0] if doc.prose_sentences else "",
+        "last_sentence": doc.prose_sentences[-1] if doc.prose_sentences else "",
+    }
+    return DocumentReport(
+        doc_id=doc_id,
+        language=lang,
+        char_count=doc.char_count,
+        prose_char_count=doc.prose_char_count,
+        word_count=doc.word_count,
+        sentence_count=len(doc.all_sentences),
+        paragraph_count=len(doc.prose_paragraphs),
+        criteria=criteria,
+        diagnostic_signals=diagnostic_signals,
+        raw_metrics=raw_metrics,
+        findings=[finding],
+    )
+
+
 def evaluate_document(
     text: str,
     *,
@@ -125,6 +223,9 @@ def evaluate_document(
 ) -> DocumentReport:
     doc = parse_document(text, language)
     lang = doc.language
+
+    if doc.char_count < MIN_VALID_DOC_CHARS:
+        return _build_empty_or_truncated_report(doc, doc_id=doc_id)
 
     norm_1k = max(doc.char_count, 100) / 1000.0
     all_findings: list[SpanFinding] = []
@@ -749,6 +850,7 @@ def evaluate_document(
         )
 
     diagnostic_signals: dict[str, Any] = {
+        "is_empty_or_truncated": False,
         "sentence_length_mean": sent_len_mean,
         "sentence_length_cv": sent_len_cv,
         "paragraph_sent_cv": para_sent_cv,

@@ -46,6 +46,20 @@ _JA_TECH_REVISION_QUICK_6_IDS = (
     "ja_rev_12_mixed_dense_spec",
 )
 
+_JA_FRONTIER_GEN_4_IDS = (
+    "ja_frontier_gen_01_noisy_minutes_exec",
+    "ja_frontier_gen_02_price_and_deprecation",
+    "ja_frontier_gen_03_sales_vs_dev_tradeoff",
+    "ja_frontier_gen_04_complex_api_spec",
+)
+
+_JA_FRONTIER_REV_4_IDS = (
+    "ja_frontier_rev_01_hidden_logic_flaws",
+    "ja_frontier_rev_02_apology_liability_boundary",
+    "ja_frontier_rev_03_dense_compression",
+    "ja_frontier_rev_04_incident_to_exec",
+)
+
 DATASET_CATALOG: dict[str, dict[str, Any]] = {
     "ja-biz-24": {
         "file": "ja_biz_24.jsonl",
@@ -141,10 +155,44 @@ DATASET_CATALOG: dict[str, dict[str, Any]] = {
             "読者レベル別解説2問）"
         ),
     },
+    "ja-frontier-8": {
+        "file": "ja_frontier_8.jsonl",
+        "language": "ja",
+        "task_type": "mixed",
+        "count": 8,
+        "description": (
+            "フロンティアモデル吟味用・高難度日本語8問（ノイズ混在メモ取捨選択・値上げ＋機能縮小メール・"
+            "利害対立調整提案・複雑API仕様の生成4問＋矛盾検出・責任線引きお詫び・無欠損半減圧縮・"
+            "技術障害→役員向け書き換えの推敲4問）"
+        ),
+    },
+    "ja-frontier-gen-4": {
+        "file": "ja_frontier_8.jsonl",
+        "subset_ids": _JA_FRONTIER_GEN_4_IDS,
+        "language": "ja",
+        "task_type": "generation",
+        "count": 4,
+        "description": (
+            "フロンティアモデル吟味用・高難度生成4問（雑多メモからの経営判断サマリー・"
+            "値上げ＋機能縮小同時通知・営業vs開発の仕様調整提案・境界条件入り組むAPI仕様書）"
+        ),
+    },
+    "ja-frontier-rev-4": {
+        "file": "ja_frontier_8.jsonl",
+        "subset_ids": _JA_FRONTIER_REV_4_IDS,
+        "language": "ja",
+        "task_type": "revision",
+        "count": 4,
+        "description": (
+            "フロンティアモデル吟味用・高難度推敲4問（数値/時制矛盾の潜む報告書・"
+            "謝罪と責任範囲線引きメール・AI水増し企画書の無欠損半減圧縮・開発者障害報告→役員向け翻訳）"
+        ),
+    },
 }
 
 # Backwards-compatible and convenience aliases
 _ALIASES = {
+    "ja-frontier": "ja-frontier-8",
     "ja-biz": "ja-biz-24",
     "ja-biz-6": "ja-biz-quick-6",
     "ja-biz-rev": "ja-biz-revision-12",

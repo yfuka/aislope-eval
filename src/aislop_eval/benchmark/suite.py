@@ -18,13 +18,21 @@ from typing import Any, Callable
 
 from aislop_eval.benchmark.datasets import get_dataset_tasks
 from aislop_eval.benchmark.leaderboard import DEFAULT_LEADERBOARD_PATH
+from aislop_eval.benchmark.pairwise import (
+    DEFAULT_PAIRWISE_PANEL_SPECS,
+    PairingMode,
+    PairwiseTournamentReport,
+    render_pairwise_markdown,
+    run_pairwise_tournament,
+)
 from aislop_eval.benchmark.runner import (
     DEFAULT_MAX_WORKERS,
     GeneratorFn,
     run_generation_benchmark,
 )
+from aislop_eval.core.evaluator import evaluate_document
 from aislop_eval.core.models import CorpusReport, DocumentReport
-from aislop_eval.llm.judge import JudgeConfig
+from aislop_eval.llm.judge import JudgeConfig, call_llm_json
 from aislop_eval.llm.providers import GenerationResult, ModelEndpointConfig, generate_text_from_api
 from aislop_eval.reporting.human_sheet import generate_blind_human_sheet
 
@@ -128,6 +136,26 @@ SUITE_CATALOG: dict[str, BenchmarkSuiteSpec] = {
         default_judge_spec="openrouter:qwen/qwen3.8-flash",
         recommended_workers=4,
     ),
+    "openrouter-frontier-audit": BenchmarkSuiteSpec(
+        suite_id="openrouter-frontier-audit",
+        title="OpenRouter フロンティア高難度吟味スイート（5モデル・ja-frontier-8）",
+        description=(
+            "フロンティア5モデル（Claude Sonnet 5.5 / GPT-6.2 Sol / Gemini 4 Neon / "
+            "Gemini 4 Hydrogen / DeepSeek V4 Pro）を高難度8問（ja-frontier-gen-4 + ja-frontier-rev-4）"
+            "で比較し、クロスファミリー・ペアワイズ審判（--pairwise-judge）で実務品質差とクセを浮き彫りにするスイート"
+        ),
+        targets=(
+            "openrouter:anthropic/claude-sonnet-5.5=Claude-Sonnet-5.5",
+            "openrouter:openai/gpt-6.2-sol=GPT-6.2-Sol",
+            "openrouter:google/gemini-4-neon=Gemini-4-Neon",
+            "openrouter:google/gemini-4-hydrogen=Gemini-4-Hydrogen",
+            "openrouter:deepseek/deepseek-v4-pro=DeepSeek-V4-Pro",
+        ),
+        generation_dataset="ja-frontier-gen-4",
+        revision_dataset="ja-frontier-rev-4",
+        default_judge_spec="openrouter:qwen/qwen3.8-flash",
+        recommended_workers=5,
+    ),
 }
 
 
@@ -148,11 +176,12 @@ class SuiteRunReport:
     discriminative_diagnostics: dict[str, Any]
     generation_corpus: CorpusReport | None = None
     revision_corpus: CorpusReport | None = None
+    pairwise_report: PairwiseTournamentReport | None = None
     output_dir: str = ""
     artifacts: dict[str, str] = field(default_factory=dict)
 
     def to_summary_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "suite_id": self.suite_id,
             "title": self.title,
             "started_at": self.started_at,
@@ -166,6 +195,9 @@ class SuiteRunReport:
             "discriminative_diagnostics": self.discriminative_diagnostics,
             "artifacts": self.artifacts,
         }
+        if self.pairwise_report is not None:
+            payload["pairwise_tournament"] = self.pairwise_report.to_dict()
+        return payload
 
 
 def list_suites_metadata() -> dict[str, dict[str, Any]]:
@@ -457,13 +489,100 @@ def render_suite_markdown(report: SuiteRunReport) -> str:
             lines.append("- 目立った読みづらさ指摘なし")
         lines.append("")
 
+    if report.pairwise_report is not None:
+        pw = report.pairwise_report
+        rel = pw.reliability
+        lines.extend(
+            [
+                "## 5. ペアワイズ比較トーナメント（Bradley-Terry Elo ＆ 5観点勝率・クセ抽出）",
+                "",
+                f"- **審判パネル**: {', '.join(f'`{s}`' for s in pw.judge_specs)}"
+                f"（自己ファミリー除外: `{'ON' if pw.exclude_self_judge else 'OFF'}`）",
+                f"- **審判信頼性**: 対戦数 `{rel.get('total_matchups', 0)}`（不戦勝スキップ `{rel.get('walkover_matchups', 0)}` / "
+                f"接戦・割れ `{rel.get('close_call_count', 0)}`）"
+                f" / AB/BA 位置逆転率 `{rel.get('position_bias_rate', 0.0) * 100:.1f}%`"
+                + (
+                    f" / 審判間一致率 `{rel['inter_judge_agreement_rate'] * 100:.1f}%`"
+                    if rel.get("inter_judge_agreement_rate") is not None
+                    else ""
+                )
+                + f" / **審判実測コスト**: `${rel.get('total_cost_usd', 0.0):.4f}`",
+                "",
+                "| 順位 | モデル | BT Elo | 総合勝率 | 即用性・書式 | 敬語・言葉遣い | 読みやすさ | 簡潔さ | 忠実度・制約 |",
+                "|---:|---|---:|---:|---:|---:|---:|---:|---:|",
+            ]
+        )
+        from aislop_eval.llm.judge import PAIRWISE_AXES
+
+        for rank, m_lbl in enumerate(pw.models, start=1):
+            ax_cells = " | ".join(
+                f"{pw.axis_win_rates.get(m_lbl, {}).get(ax, 0.0):.0f}%"
+                for ax in PAIRWISE_AXES
+            )
+            lines.append(
+                f"| {rank} | **{m_lbl}** | {pw.elo_ratings.get(m_lbl, 1500.0):.1f} "
+                f"| **{pw.win_rates.get(m_lbl, 0.0):.1f}%** | {ax_cells} |"
+            )
+
+        lines.extend(["", "### モデル別の強み・弱み（ペアワイズ審判による自動抽出）", ""])
+        for m_lbl in pw.models:
+            q = pw.model_quirks.get(m_lbl, {})
+            s_str = ", ".join(f"{tag}({cnt})" for tag, cnt in q.get("strengths", [])[:5]) or "なし"
+            w_str = ", ".join(f"{tag}({cnt})" for tag, cnt in q.get("weaknesses", [])[:5]) or "なし"
+            lines.append(f"- **{m_lbl}**: 勝因=[{s_str}] / 敗因=[{w_str}]")
+            for ex in (q.get("sample_excerpts") or [])[:2]:
+                lines.append(f"  - 敗因抜粋: {ex}")
+        lines.append("")
+
     if report.artifacts:
-        lines.extend(["## 5. 保存された成果物", ""])
+        sec_no = 6 if report.pairwise_report is not None else 5
+        lines.extend([f"## {sec_no}. 保存された成果物", ""])
         for k, path_str in report.artifacts.items():
             lines.append(f"- **{k}**: `{path_str}`")
         lines.append("")
 
     return "\n".join(lines)
+
+
+def _evaluate_saved_jsonl_corpus(jsonl_path: Path) -> CorpusReport:
+    """Re-evaluate a saved benchmark JSONL locally (zero API calls) into a CorpusReport."""
+    if not jsonl_path.exists():
+        return CorpusReport(documents=[], model_summaries={})
+    docs: list[DocumentReport] = []
+    by_model: dict[str, list[DocumentReport]] = {}
+    for idx, raw_line in enumerate(jsonl_path.read_text(encoding="utf-8").splitlines(), start=1):
+        if not raw_line.strip():
+            continue
+        row = json.loads(raw_line)
+        m_lbl = str(row.get("model") or row.get("model_label") or "unknown")
+        t_id = str(row.get("task_id") or f"task_{idx}")
+        doc_id = str(row.get("id") or f"{m_lbl}/{t_id}#t{row.get('trial', 1)}")
+        doc = evaluate_document(str(row.get("text") or ""), doc_id=doc_id)
+        doc.generation_meta = {
+            "model_label": m_lbl,
+            "model_name": str(row.get("model_name") or m_lbl),
+            "provider": str(row.get("provider") or ""),
+            "task_id": t_id,
+            "trial": int(row.get("trial", 1)),
+            "prompt": str(row.get("prompt") or ""),
+            "latency_ms": int(row.get("latency_ms", 0)),
+            "usage": dict(row.get("usage") or {}),
+        }
+        docs.append(doc)
+        by_model.setdefault(m_lbl, []).append(doc)
+
+    model_summaries: dict[str, dict[str, Any]] = {}
+    for m_lbl, m_docs in by_model.items():
+        crit_means: dict[str, float] = {}
+        for cid in ("L1", "L2", "L3", "L4"):
+            vals = [d.criteria[cid].score for d in m_docs if cid in d.criteria]
+            if vals:
+                crit_means[cid] = round(statistics.mean(vals), 2)
+        model_summaries[m_lbl] = {
+            "doc_count": len(m_docs),
+            "criterion_means": crit_means,
+        }
+    return CorpusReport(documents=docs, model_summaries=model_summaries)
 
 
 def run_benchmark_suite(
@@ -474,6 +593,11 @@ def run_benchmark_suite(
     revision_dataset_override: str | None = None,
     judge_spec: str | None = None,
     use_default_judge: bool = False,
+    pairwise_judge_specs: list[str] | None = None,
+    exclude_self_judge: bool = True,
+    pairwise_pairing: PairingMode = "round_robin",
+    pairwise_only: bool = False,
+    pairwise_llm_caller=call_llm_json,
     max_tokens: int | None = DEFAULT_OPENROUTER_SAFE_MAX_TOKENS,
     resume: bool = False,
     trials: int = 1,
@@ -484,7 +608,7 @@ def run_benchmark_suite(
     progress_callback: Callable[[str], None] | None = None,
     generator_fn: GeneratorFn = generate_text_from_api,
 ) -> SuiteRunReport:
-    """Run a two-stage (generation + revision) benchmark suite and produce integrated diagnostics."""
+    """Run a two-stage (generation + revision) benchmark suite with optional pairwise tournament."""
     spec = get_suite_spec(suite_id)
     target_specs = list(targets_override) if targets_override else list(spec.targets)
     effective_max_tokens = max_tokens if (max_tokens is None or max_tokens > 0) else None
@@ -511,47 +635,83 @@ def run_benchmark_suite(
     resolved_gen_name, gen_tasks = get_dataset_tasks(gen_ds_name)
     resolved_rev_name, rev_tasks = get_dataset_tasks(rev_ds_name)
 
-    gen_fn = generator_fn
-    rev_fn = generator_fn
-    if resume:
-        gen_fn, gen_cached = _build_resumable_generator(gen_out_jsonl, generator_fn)
-        rev_fn, rev_cached = _build_resumable_generator(rev_out_jsonl, generator_fn)
-        if progress_callback and (gen_cached or rev_cached):
-            progress_callback(f"キャッシュ再利用 (--resume): 生成 {gen_cached}件 / 推敲 {rev_cached}件")
+    if pairwise_only:
+        existing_jsonls = [p for p in (gen_out_jsonl, rev_out_jsonl) if p.exists()]
+        if not existing_jsonls:
+            raise FileNotFoundError(
+                f"--pairwise-only には保存済みの generation_outputs.jsonl または revision_outputs.jsonl が必要です: {out_root}"
+            )
+        if progress_callback:
+            progress_callback(f"[pairwise-only] 保存済み出力を再利用してローカル再集計＋ペアワイズ対戦のみ実行します: {out_root}")
+        gen_corpus = _evaluate_saved_jsonl_corpus(gen_out_jsonl)
+        rev_corpus = _evaluate_saved_jsonl_corpus(rev_out_jsonl)
+    else:
+        gen_fn = generator_fn
+        rev_fn = generator_fn
+        if resume:
+            gen_fn, gen_cached = _build_resumable_generator(gen_out_jsonl, generator_fn)
+            rev_fn, rev_cached = _build_resumable_generator(rev_out_jsonl, generator_fn)
+            if progress_callback and (gen_cached or rev_cached):
+                progress_callback(f"キャッシュ再利用 (--resume): 生成 {gen_cached}件 / 推敲 {rev_cached}件")
 
-    if progress_callback:
-        progress_callback(f"[Stage 1/2] 生成ベンチ開始: {resolved_gen_name} ({len(gen_tasks)}問 × {len(target_cfgs)}モデル)")
-    gen_corpus = run_generation_benchmark(
-        target_cfgs,
-        gen_tasks,
-        dataset_name=resolved_gen_name,
-        trials=trials,
-        judge_config=judge_cfg,
-        save_outputs_path=gen_out_jsonl,
-        record_leaderboard=record_leaderboard,
-        leaderboard_path=leaderboard_path,
-        notes=f"suite:{suite_id}",
-        max_workers=workers,
-        progress_callback=progress_callback,
-        generator_fn=gen_fn,
-    )
+        if progress_callback:
+            progress_callback(f"[Stage 1/2] 生成ベンチ開始: {resolved_gen_name} ({len(gen_tasks)}問 × {len(target_cfgs)}モデル)")
+        gen_corpus = run_generation_benchmark(
+            target_cfgs,
+            gen_tasks,
+            dataset_name=resolved_gen_name,
+            trials=trials,
+            judge_config=judge_cfg,
+            save_outputs_path=gen_out_jsonl,
+            record_leaderboard=record_leaderboard,
+            leaderboard_path=leaderboard_path,
+            notes=f"suite:{suite_id}",
+            max_workers=workers,
+            progress_callback=progress_callback,
+            generator_fn=gen_fn,
+        )
 
-    if progress_callback:
-        progress_callback(f"[Stage 2/2] 推敲＆意味保持ベンチ開始: {resolved_rev_name} ({len(rev_tasks)}問 × {len(target_cfgs)}モデル)")
-    rev_corpus = run_generation_benchmark(
-        target_cfgs,
-        rev_tasks,
-        dataset_name=resolved_rev_name,
-        trials=trials,
-        judge_config=judge_cfg,
-        save_outputs_path=rev_out_jsonl,
-        record_leaderboard=record_leaderboard,
-        leaderboard_path=leaderboard_path,
-        notes=f"suite:{suite_id}",
-        max_workers=workers,
-        progress_callback=progress_callback,
-        generator_fn=rev_fn,
+        if progress_callback:
+            progress_callback(f"[Stage 2/2] 推敲＆意味保持ベンチ開始: {resolved_rev_name} ({len(rev_tasks)}問 × {len(target_cfgs)}モデル)")
+        rev_corpus = run_generation_benchmark(
+            target_cfgs,
+            rev_tasks,
+            dataset_name=resolved_rev_name,
+            trials=trials,
+            judge_config=judge_cfg,
+            save_outputs_path=rev_out_jsonl,
+            record_leaderboard=record_leaderboard,
+            leaderboard_path=leaderboard_path,
+            notes=f"suite:{suite_id}",
+            max_workers=workers,
+            progress_callback=progress_callback,
+            generator_fn=rev_fn,
+        )
+
+    # Optional Stage 3: Cross-family pairwise tournament over saved outputs
+    effective_pw_specs = (
+        list(pairwise_judge_specs)
+        if pairwise_judge_specs
+        else (list(DEFAULT_PAIRWISE_PANEL_SPECS) if pairwise_only else None)
     )
+    pairwise_report: PairwiseTournamentReport | None = None
+    if effective_pw_specs:
+        pw_inputs = [p for p in (gen_out_jsonl, rev_out_jsonl) if p.exists()]
+        if pw_inputs:
+            if progress_callback:
+                progress_callback(
+                    f"[Pairwise] クロスファミリー審判パネルで総当たり比較開始 ({len(effective_pw_specs)}審判)..."
+                )
+            pairwise_report = run_pairwise_tournament(
+                jsonl_paths=pw_inputs,
+                judge_specs=effective_pw_specs,
+                exclude_self_judge=exclude_self_judge,
+                pairing=pairwise_pairing,
+                max_workers=workers,
+                output_dir=out_root,
+                llm_caller=pairwise_llm_caller,
+                progress_callback=progress_callback,
+            )
 
     finished_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -662,6 +822,9 @@ def run_benchmark_suite(
             artifacts["human_eval_sheet"] = str(sheet_path)
             artifacts["human_eval_key"] = str(key_path)
 
+    if pairwise_report is not None:
+        artifacts.update(pairwise_report.artifacts)
+
     report = SuiteRunReport(
         suite_id=spec.suite_id,
         title=spec.title,
@@ -676,6 +839,7 @@ def run_benchmark_suite(
         discriminative_diagnostics=disc_diag,
         generation_corpus=gen_corpus,
         revision_corpus=rev_corpus,
+        pairwise_report=pairwise_report,
         output_dir=str(out_root),
         artifacts=artifacts,
     )

@@ -31,6 +31,11 @@ from aislop_eval.benchmark.leaderboard import (
     LeaderboardStore,
     sort_leaderboard,
 )
+from aislop_eval.benchmark.pairwise import (
+    DEFAULT_PAIRWISE_PANEL_SPECS,
+    render_pairwise_markdown,
+    run_pairwise_tournament,
+)
 from aislop_eval.benchmark.runner import (
     DEFAULT_MAX_WORKERS,
     BenchmarkCancelledError,
@@ -65,7 +70,7 @@ from aislop_eval.reporting.terminal import (
     render_terminal_report,
 )
 
-SUBCOMMANDS = ("check", "run", "suite", "compare", "leaderboard", "datasets", "sheet", "web")
+SUBCOMMANDS = ("check", "run", "suite", "tournament", "compare", "leaderboard", "datasets", "sheet", "web")
 
 
 def _configure_utf8_stdio() -> None:
@@ -356,6 +361,31 @@ def build_parser() -> argparse.ArgumentParser:
         help="LLM Judge モデルを明示指定（例: openrouter:qwen/qwen3.8-flash。指定時は自動で Judge 有効化）",
     )
     p_suite.add_argument("--no-judge", action="store_true", help="LLM Judge を明示的に無効化（既定）")
+    p_suite.add_argument(
+        "--pairwise-judge",
+        action="append",
+        default=None,
+        help=(
+            "ペアワイズ比較トーナメント用の審判モデル指定（複数回指定でクロスファミリーパネル化。"
+            "例: --pairwise-judge openrouter:anthropic/claude-haiku-5.5 --pairwise-judge openrouter:openai/gpt-6-luna）"
+        ),
+    )
+    p_suite.add_argument(
+        "--no-exclude-self-judge",
+        action="store_true",
+        help="ペアワイズ審判で自社ファミリー除外を無効化する（既定は自己優遇防止のため自動除外）",
+    )
+    p_suite.add_argument(
+        "--pairwise-pairing",
+        choices=["round_robin", "swiss"],
+        default="round_robin",
+        help="ペアワイズ対戦の組合せ方式（既定: round_robin 総当たり）",
+    )
+    p_suite.add_argument(
+        "--pairwise-only",
+        action="store_true",
+        help="生成APIを呼ばず、output-dir 内の保存済み JSONL 出力に対してペアワイズ対戦とローカル再集計のみ実行する",
+    )
     p_suite.add_argument("--max-tokens", type=int, default=16384, help="生成・Judge の最大トークン上限（既定: 16384、0 で未指定）")
     p_suite.add_argument("--resume", action="store_true", help="出力ディレクトリに保存済みの JSONL 出力を再利用して再開する")
     p_suite.add_argument("-n", "--trials", type=int, default=1, help="1課題あたりの反復生成回数（既定: 1）")
@@ -364,6 +394,55 @@ def build_parser() -> argparse.ArgumentParser:
     p_suite.add_argument("--no-leaderboard", action="store_true", help="リーダーボードへの自動記録を無効化")
     p_suite.add_argument("--leaderboard-file", default=str(DEFAULT_LEADERBOARD_PATH), help="リーダーボード保存先JSON")
     p_suite.add_argument("--format", choices=["markdown", "json"], default="markdown", help="標準出力形式（既定: markdown）")
+
+    # 2c. tournament (standalone pairwise tournament on saved JSONL outputs)
+    p_tour = sub.add_parser(
+        "tournament",
+        help="保存済みベンチマーク出力（JSONL）に対して5観点ペアワイズ総当たり対戦・クセ集計・接戦抽出を実行する",
+    )
+    p_tour.add_argument(
+        "inputs",
+        nargs="+",
+        help="対戦対象の生成出力 JSONL ファイル（例: results/frontier_poc/generation_outputs.jsonl ...）",
+    )
+    p_tour.add_argument(
+        "--judge-spec",
+        action="append",
+        default=None,
+        help=(
+            "審判モデル指定（複数回指定でクロスファミリーパネル化。未指定時は既定3ファミリー軽量パネル: "
+            + ", ".join(DEFAULT_PAIRWISE_PANEL_SPECS)
+            + "）"
+        ),
+    )
+    p_tour.add_argument(
+        "--no-exclude-self-judge",
+        action="store_true",
+        help="自社ファミリー審判の自動除外を無効化する",
+    )
+    p_tour.add_argument(
+        "--pairing",
+        choices=["round_robin", "swiss"],
+        default="round_robin",
+        help="対戦組合せ方式（既定: round_robin 総当たり）",
+    )
+    p_tour.add_argument(
+        "-m",
+        "--model",
+        action="append",
+        default=None,
+        help="対戦に含めるモデルラベルを絞り込み（複数指定可）",
+    )
+    p_tour.add_argument(
+        "-t",
+        "--task",
+        action="append",
+        default=None,
+        help="対戦に含めるタスクIDを絞り込み（複数指定可）",
+    )
+    p_tour.add_argument("-j", "--max-workers", type=int, default=6, help="並列対戦実行数（既定: 6）")
+    p_tour.add_argument("-o", "--output-dir", default=None, help="レポート・接戦シート・キャッシュの保存先ディレクトリ")
+    p_tour.add_argument("--format", choices=["markdown", "json"], default="markdown", help="標準出力形式（既定: markdown）")
 
     # 3. compare
     p_cmp = sub.add_parser("compare", help="2つのテキストを読みやすさ軸で横並び比較する（--revision で意味保持ゲートも実行）")
@@ -651,6 +730,10 @@ def run_cli(argv: list[str] | None = None) -> int:
                 revision_dataset_override=args.rev_dataset,
                 judge_spec=None if args.no_judge else args.judge_spec,
                 use_default_judge=(args.with_judge and not args.no_judge),
+                pairwise_judge_specs=args.pairwise_judge,
+                exclude_self_judge=not args.no_exclude_self_judge,
+                pairwise_pairing=args.pairwise_pairing,
+                pairwise_only=args.pairwise_only,
                 max_tokens=None if args.max_tokens == 0 else args.max_tokens,
                 resume=args.resume,
                 trials=args.trials,
@@ -664,6 +747,25 @@ def run_cli(argv: list[str] | None = None) -> int:
                 print(json.dumps(suite_rep.to_summary_dict(), ensure_ascii=False, indent=2))
             else:
                 print(render_suite_markdown(suite_rep))
+            return 0
+
+        if args.command == "tournament":
+            err_con = Console(stderr=True)
+            pw_rep = run_pairwise_tournament(
+                jsonl_paths=args.inputs,
+                judge_specs=args.judge_spec,
+                exclude_self_judge=not args.no_exclude_self_judge,
+                pairing=args.pairing,
+                models_filter=args.model,
+                tasks_filter=args.task,
+                max_workers=args.max_workers,
+                output_dir=args.output_dir,
+                progress_callback=lambda msg: err_con.print(f"[dim]{msg}[/dim]"),
+            )
+            if args.format == "json":
+                print(json.dumps(pw_rep.to_dict(), ensure_ascii=False, indent=2))
+            else:
+                print(render_pairwise_markdown(pw_rep))
             return 0
 
         if args.command == "compare":

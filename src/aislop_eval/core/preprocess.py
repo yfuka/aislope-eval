@@ -7,7 +7,10 @@ from dataclasses import dataclass, field
 
 from aislop_eval.core.models import Language
 
-_FENCED_CODE_RE = re.compile(r"^(?:```|~~~).*?^(?:```|~~~)[^\n]*$", re.MULTILINE | re.DOTALL)
+_FENCED_CODE_RE = re.compile(
+    r"^[ \t]*(?:```|~~~)[^\n]*\n.*?^[ \t]*(?:```|~~~)[ \t]*$",
+    re.MULTILINE | re.DOTALL,
+)
 _OUTER_DOC_FENCE_RE = re.compile(
     r"^\s*(?:```|~~~)\s*(?:markdown|md|text|txt)?\s*\n(.*?)\n\s*(?:```|~~~)\s*$",
     re.IGNORECASE | re.DOTALL,

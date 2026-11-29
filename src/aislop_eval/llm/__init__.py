@@ -1,10 +1,15 @@
 """LLM provider and judge integrations."""
 
 from aislop_eval.llm.judge import (
+    PAIRWISE_AXES,
+    PAIRWISE_AXIS_LABELS,
     JudgeConfig,
     apply_llm_judge_to_document,
     call_llm_json,
+    call_llm_json_with_usage,
     evaluate_revision_meaning_preservation,
+    infer_model_family,
+    judge_pairwise_panel,
     judge_pairwise_position_swapped,
 )
 from aislop_eval.llm.providers import (
@@ -56,6 +61,8 @@ __all__ = [
     "ModelEndpointConfig",
     "ModelPreset",
     "OPENROUTER_DEFAULT_BASE_URL",
+    "PAIRWISE_AXES",
+    "PAIRWISE_AXIS_LABELS",
     "PROVIDER_LABELS",
     "PreparedAPIRequest",
     "ProviderName",
@@ -64,6 +71,7 @@ __all__ = [
     "apply_llm_judge_to_document",
     "build_api_request",
     "call_llm_json",
+    "call_llm_json_with_usage",
     "ensure_dotenv_loaded",
     "evaluate_revision_meaning_preservation",
     "generate_text_from_api",
@@ -72,7 +80,9 @@ __all__ = [
     "get_openrouter_grouped_presets",
     "get_provider_model_options",
     "get_provider_status",
+    "infer_model_family",
     "is_provider_configured",
+    "judge_pairwise_panel",
     "judge_pairwise_position_swapped",
     "list_model_presets",
     "reload_dotenv",
