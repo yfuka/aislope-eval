@@ -6,7 +6,8 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
 Language = Literal["ja", "en"]
-Genre = Literal["general", "tech", "business_email", "casual", "essay"]
+Genre = Literal["general", "business", "business_email", "tech", "casual", "essay"]
+TaskType = Literal["generation", "revision"]
 Grade = Literal["good", "warn", "bad"]
 Severity = Literal["info", "warning", "high"]
 CriterionScope = Literal["core", "conditional", "diagnostic", "universal", "japanese", "corpus"]
@@ -23,7 +24,7 @@ def score_to_grade(score: float) -> Grade:
 
 @dataclass
 class EvalTask:
-    """A benchmark generation prompt task with genre, interpersonal context, and constraints."""
+    """A benchmark generation or revision prompt task with context and prerequisite gates."""
 
     task_id: str
     prompt: str
@@ -35,6 +36,9 @@ class EvalTask:
     must_include: list[str] = field(default_factory=list)
     min_chars: int | None = None
     max_chars: int | None = None
+    task_type: TaskType = "generation"
+    source_text: str = ""
+    evaluate_p1: bool | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -207,10 +211,9 @@ class LeaderboardEntry:
 
     @property
     def reference_mean(self) -> float:
-        # For the native-readability schema (L1-L4 + optional P1), average only
-        # readability axes so U4 (diversity diagnostic) stays independent.
+        # Average the 4 core readability axes (L1-L4); keep U4 diversity independent.
         if any(k in self.criterion_means for k in ("L1", "L2", "L3", "L4")):
-            vals = [self.criterion_means[k] for k in ("L1", "L2", "L3", "L4", "P1") if k in self.criterion_means]
+            vals = [self.criterion_means[k] for k in ("L1", "L2", "L3", "L4") if k in self.criterion_means]
             return round(sum(vals) / len(vals), 2) if vals else 0.0
         vals = list(self.criterion_means.values())
         if self.u4_homogenization_score is not None:

@@ -62,8 +62,9 @@ def _get_yomiyasu_diff() -> ModuleType:
 
 # Genre -> yomiyasu doc_type mapping
 _GENRE_TO_DOC_TYPE: dict[str, str | None] = {
-    "tech": "article",
+    "business": "article",
     "business_email": "mail",
+    "tech": "article",
     "casual": "essay",
     "essay": "essay",
     "general": None,
@@ -104,7 +105,7 @@ YOMIYASU_RULE_MAP: dict[str, YomiyasuRuleSpec] = {
         weight=7.0,
         severity="info",
         suggestion="内容がそのまま伝わる具体的な見出しにします。",
-        skip_genres=("essay", "casual"),
+        skip_genres=("tech", "essay", "casual"),
     ),
     "calque": YomiyasuRuleSpec(
         criterion_id="L1",

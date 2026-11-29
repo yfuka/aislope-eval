@@ -8,6 +8,10 @@ from dataclasses import dataclass, field
 from aislop_eval.core.models import Language
 
 _FENCED_CODE_RE = re.compile(r"^(?:```|~~~).*?^(?:```|~~~)[^\n]*$", re.MULTILINE | re.DOTALL)
+_OUTER_DOC_FENCE_RE = re.compile(
+    r"^\s*(?:```|~~~)\s*(?:markdown|md|text|txt)?\s*\n(.*?)\n\s*(?:```|~~~)\s*$",
+    re.IGNORECASE | re.DOTALL,
+)
 _INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 
 _HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+(.+?)\s*$", re.MULTILINE)
@@ -71,8 +75,24 @@ class ParsedDocument:
         return max(1, hi + 1)
 
 
+def _unwrap_outer_doc_fence(text: str) -> str:
+    """Unwrap a single outer ```markdown / ```md / ```text fence wrapping the whole document."""
+    m = _OUTER_DOC_FENCE_RE.match(text)
+    if not m:
+        return text
+    inner = m.group(1)
+    # Only unwrap if the outer fence didn't accidentally span across two separate fenced blocks
+    if re.search(r"^\s*(?:```|~~~)\s*$", inner, re.MULTILINE):
+        # Allow nested code blocks inside a markdown wrapper (even number of fence lines)
+        fence_lines = re.findall(r"^\s*(?:```|~~~)", inner, re.MULTILINE)
+        if len(fence_lines) % 2 != 0:
+            return text
+    return inner
+
+
 def detect_language(text: str) -> Language:
-    cleaned = _FENCED_CODE_RE.sub(" ", text)
+    unwrapped = _unwrap_outer_doc_fence(text.replace("\r\n", "\n").replace("\r", "\n"))
+    cleaned = _FENCED_CODE_RE.sub(" ", unwrapped)
     kana_count = len(_JA_KANA_RE.findall(cleaned))
     cjk_count = len(_CJK_RE.findall(cleaned))
     latin_words = len(_EN_WORD_RE.findall(cleaned))
@@ -122,7 +142,7 @@ def split_sentences(paragraph: str, language: Language) -> list[str]:
 
 
 def parse_document(text: str, language: Language | None = None) -> ParsedDocument:
-    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    normalized = _unwrap_outer_doc_fence(text.replace("\r\n", "\n").replace("\r", "\n"))
     lang = language or detect_language(normalized)
     masked = _mask_fenced_code(normalized)
 

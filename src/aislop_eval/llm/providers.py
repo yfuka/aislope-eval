@@ -225,22 +225,29 @@ MODEL_CATALOG: dict[ProviderName, tuple[ModelPreset, ...]] = {
             provider="openrouter",
             model_id="openai/gpt-6.2-sol",
             display_name="GPT-6.2 Sol",
-            description="OpenRouter経由・バランス主力（既定）",
+            description="OpenRouter経由・OpenAI主力（既定）",
             reasoning_efforts=("low", "medium", "high", "xhigh"),
         ),
         ModelPreset(
             provider="openrouter",
             model_id="openai/gpt-6.1-terra",
             display_name="GPT-6.1 Terra",
-            description="OpenRouter経由・高速＆自然な文章生成",
+            description="OpenRouter経由・OpenAI高速バランス型",
             reasoning_efforts=("low", "medium", "high"),
         ),
         ModelPreset(
             provider="openrouter",
-            model_id="anthropic/claude-sonnet-5-5",
+            model_id="anthropic/claude-sonnet-5.5",
             display_name="Claude Sonnet 5.5",
             description="OpenRouter経由・Anthropic主力",
             reasoning_efforts=("low", "medium", "high", "max"),
+        ),
+        ModelPreset(
+            provider="openrouter",
+            model_id="anthropic/claude-haiku-5.5",
+            display_name="Claude Haiku 5.5",
+            description="OpenRouter経由・Anthropic最速低コスト",
+            reasoning_efforts=("low", "medium", "high"),
         ),
         ModelPreset(
             provider="openrouter",
@@ -251,9 +258,50 @@ MODEL_CATALOG: dict[ProviderName, tuple[ModelPreset, ...]] = {
         ),
         ModelPreset(
             provider="openrouter",
+            model_id="google/gemini-4-hydrogen",
+            display_name="Gemini 4 Hydrogen",
+            description="OpenRouter経由・Google高速フロンティア",
+            reasoning_efforts=("minimal", "low", "medium", "high", "xhigh"),
+        ),
+        ModelPreset(
+            provider="openrouter",
             model_id="google/gemini-3.8-flash",
             display_name="Gemini 3.8 Flash",
-            description="OpenRouter経由・高速バランス型",
+            description="OpenRouter経由・Google軽量バランス型",
+            reasoning_efforts=("low", "medium", "high"),
+        ),
+        ModelPreset(
+            provider="openrouter",
+            model_id="qwen/qwen4-max",
+            display_name="Qwen4 Max",
+            description="OpenRouter経由・Alibaba最上位",
+            reasoning_efforts=("low", "medium", "high"),
+        ),
+        ModelPreset(
+            provider="openrouter",
+            model_id="deepseek/deepseek-v4-pro",
+            display_name="DeepSeek V4 Pro",
+            description="OpenRouter経由・高コスパ推論主力",
+            reasoning_efforts=("low", "medium", "high"),
+        ),
+        ModelPreset(
+            provider="openrouter",
+            model_id="x-ai/grok-4.7",
+            display_name="Grok 4.7",
+            description="OpenRouter経由・xAIフラッグシップ",
+            reasoning_efforts=("low", "medium", "high"),
+        ),
+        ModelPreset(
+            provider="openrouter",
+            model_id="meta-llama/llama-4-maverick",
+            display_name="Llama 4 Maverick",
+            description="OpenRouter経由・オープンウェイト基準線",
+        ),
+        ModelPreset(
+            provider="openrouter",
+            model_id="mistralai/mistral-small-2603",
+            display_name="Mistral Small 2603",
+            description="OpenRouter経由・Mistral軽量モデル",
             reasoning_efforts=("low", "medium", "high"),
         ),
     ),
@@ -977,7 +1025,10 @@ def build_api_request(
         if config.top_p is not None:
             payload["top_p"] = config.top_p
         if config.max_tokens is not None:
-            payload["max_completion_tokens"] = config.max_tokens
+            if prov == "openrouter":
+                payload["max_tokens"] = config.max_tokens
+            else:
+                payload["max_completion_tokens"] = config.max_tokens
         if effort is not None:
             payload["reasoning_effort"] = effort
         if config.seed is not None:
@@ -1114,24 +1165,51 @@ def _raise_for_status_with_detail(
     raise httpx.HTTPStatusError(msg, request=resp.request, response=resp)
 
 
+_RETRYABLE_HTTP_STATUS = frozenset({408, 429, 500, 502, 503, 504})
+
+
 def generate_text_from_api(
     user_prompt: str,
     config: ModelEndpointConfig,
     *,
     json_mode: bool = False,
+    max_retries: int = 5,
 ) -> GenerationResult:
     req = build_api_request(user_prompt, config, json_mode=json_mode)
     t0 = time.perf_counter()
 
-    with httpx.Client(timeout=config.timeout_seconds) as client:
-        resp = client.post(
-            req.url,
-            headers=req.headers or None,
-            params=req.params or None,
-            json=req.payload,
-        )
-        _raise_for_status_with_detail(resp, req.provider, req.model, url=req.url)
-        body = resp.json()
+    attempts = max(1, int(max_retries))
+    body: dict[str, Any] = {}
+    for attempt in range(attempts):
+        try:
+            with httpx.Client(timeout=config.timeout_seconds) as client:
+                resp = client.post(
+                    req.url,
+                    headers=req.headers or None,
+                    params=req.params or None,
+                    json=req.payload,
+                )
+                is_inflight_402 = (
+                    resp.status_code == 402
+                    and ("in-flight" in resp.text.lower() or "retry after" in resp.text.lower())
+                )
+                if (resp.status_code in _RETRYABLE_HTTP_STATUS or is_inflight_402) and attempt + 1 < attempts:
+                    retry_after = resp.headers.get("retry-after")
+                    if retry_after and retry_after.replace(".", "", 1).isdigit():
+                        wait_s = min(20.0, float(retry_after))
+                    elif is_inflight_402:
+                        wait_s = min(20.0, 4.0 * (attempt + 1))
+                    else:
+                        wait_s = min(16.0, 2.0 * (2**attempt))
+                    time.sleep(wait_s)
+                    continue
+                _raise_for_status_with_detail(resp, req.provider, req.model, url=req.url)
+                body = resp.json()
+                break
+        except (httpx.TimeoutException, httpx.TransportError):
+            if attempt + 1 >= attempts:
+                raise
+            time.sleep(min(16.0, 2.0 * (2**attempt)))
 
     if req.provider == "gemini":
         candidates = body.get("candidates") or []
@@ -1140,10 +1218,13 @@ def generate_text_from_api(
         usage = body.get("usageMetadata", {})
     elif req.provider in ("openai", "openrouter"):
         choices = body.get("choices") or []
-        msg_content = choices[0].get("message", {}).get("content") if choices else ""
+        msg_obj = choices[0].get("message", {}) if choices else {}
+        msg_content = msg_obj.get("content")
         if isinstance(msg_content, list):
             text = "".join(
-                part.get("text", "") for part in msg_content if isinstance(part, dict)
+                part.get("text", "")
+                for part in msg_content
+                if isinstance(part, dict) and part.get("type", "text") != "reasoning"
             )
         else:
             text = msg_content or ""

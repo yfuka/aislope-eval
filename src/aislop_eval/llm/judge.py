@@ -67,21 +67,40 @@ def _extract_json_object(raw: str) -> dict[str, Any]:
     return json.loads(cleaned)
 
 
-def call_llm_json(system_prompt: str, user_prompt: str, config: JudgeConfig) -> dict[str, Any]:
+def call_llm_json(
+    system_prompt: str,
+    user_prompt: str,
+    config: JudgeConfig,
+    *,
+    max_json_retries: int = 3,
+) -> dict[str, Any]:
     ep_cfg = config.to_endpoint_config(system_prompt)
-    gen = generate_text_from_api(user_prompt, ep_cfg, json_mode=True)
-    return _extract_json_object(gen.text)
+    last_err: Exception | None = None
+    attempts = max(1, int(max_json_retries))
+    for attempt in range(attempts):
+        gen = generate_text_from_api(user_prompt, ep_cfg, json_mode=True)
+        try:
+            return _extract_json_object(gen.text)
+        except (json.JSONDecodeError, ValueError) as exc:
+            last_err = exc
+            if attempt + 1 >= attempts:
+                raise
+    assert last_err is not None
+    raise last_err
 
 
-_SINGLE_DOC_SYSTEM_PROMPT = """あなたは言語学・編集実務に精通した、日本語ネイティブにとっての「読みやすさ（わかりやすさ）」の評価者です。
-文法上は誤っていない文章であっても、読み手に余計な認知負荷や引っかかりを与える箇所を見抜き、採点ルーブリック（各項目 0.0〜2.0点、高いほど読みやすい）に従ってJSONのみを返してください。
+_SINGLE_DOC_SYSTEM_PROMPT = """あなたはローカル解析器（yomiyasu + SudachiPy）の補完として動作する、最小限の意味的チェック担当です。
+表層の文字数・漢字率・装飾・文長・定型句は既にローカル側で採点済みのため無視し、**ルールでは検出できない意味レベルの明確な読みづらさ欠陥だけ**を最大5件まで抽出し、JSONのみを返してください。
 
-【採点バイアス防止の厳守ルール】
-1. 文章の長さ、見出し（#）や箇条書き（・/-）の多さ、太字の多さで絶対に加点してはいけません。流れを分断する不要な装飾は L3 で減点してください。
-2. 漢字の多さや専門用語の反復だけで不当に減点しないでください。技術文書や専門家向け文章では、正確な専門用語の統一や簡潔な短文揃い、自然な無生物主語（例：本APIはJSONを返す）は読みやすさにつながります。
-3. 「直しすぎ」禁止：文脈上自然で一読してスッと意味が取れる表現まで、好みの問題で減点しないでください。
-4. 二重減点禁止：同じ問題箇所を複数軸で重複減点せず、最も当てはまる1軸（L1〜L4 または P1）だけに記録してください。
-5. 減点した場合は必ず本文中の具体的な該当箇所（excerpt）を抜き出してください。"""
+【検出対象（この3点＋明確な水増しのみ）】
+- L1: 辞書にない不自然な造語・文脈上の誤用（専門用語の統一や漢字の多さは減点禁止）
+- L2: 主述のねじれ・意味的な係り受けの曖昧さ
+- L3: 指示語(これ・それ)の参照先不明・暗黙の前提や主語の欠落・論理の飛び
+- L4: ルール未検出の明確な同内容の繰り返し水増し
+
+【厳守ルール】
+- 明確な欠陥がなければ必ず `"issues": []` を返してください（好みの書き換え・直しすぎ厳禁）。
+- 1箇所を複数軸に重複計上せず、必ず本文からの短い抜粋（excerpt）を添えてください。"""
 
 
 def apply_llm_judge_to_document(
@@ -91,61 +110,75 @@ def apply_llm_judge_to_document(
     task_prompt: str = "",
     llm_caller=call_llm_json,
 ) -> DocumentReport:
-    has_p1 = "P1" in report.criteria
-    criteria_desc = [
-        "L1 (語句・表記の明瞭さ): 曖昧な比喩、不自然な直訳語・造語、不要な抽象語、表記揺れや漢字過多による引っかかりがないか (0-2)",
-        "L2 (文構造の読みやすさ): 過長文、主述のねじれ、係り受けの曖昧さ、不自然なモノ主語、名詞詰め込み、単調な文末連続がないか (0-2)",
-        "L3 (つながり・流れ): 指示語(これ・それ)の参照先不明、必要な主語や前提の欠落、接続詞の過剰・飛躍、流れを壊す装飾がないか (0-2)",
-        "L4 (簡潔さ): 回りくどい表現(〜することが可能等)、重複表現、過剰な否定対比、言い換え水増し、不要な前置き・締めがないか (0-2)",
-    ]
-    if has_p1:
-        criteria_desc.append(
-            "P1 (場面・読者への適合): 指定された相手との関係性・読者レベル・ジャンルに合った自然な敬語・距離感・文体になっているか (0-2)"
-        )
+    """Apply minimal semantic defect checks on top of deterministic local L1-L4 scores.
 
-    score_template = '{"L1": 2.0, "L2": 2.0, "L3": 2.0, "L4": 2.0' + (', "P1": 2.0}' if has_p1 else "}")
+    Local (model-independent) scoring remains the primary backbone. The LLM Judge only
+    applies capped, excerpt-backed deductions (-0.15 minor / -0.35 major, max -0.60/axis)
+    for semantic defects that rules cannot reliably detect (e.g., broken subject-predicate,
+    ambiguous attachment, missing prerequisite context).
+    """
     user_prompt = (
         f"【想定ジャンル】: {report.genre}\n"
-        f"【想定読者・場面】: {report.audience or '指定なし（一般的なネイティブ読者）'}\n"
-        f"【元の依頼プロンプト】: {task_prompt or '指定なし'}\n\n"
-        "【評価対象項目】:\n" + "\n".join(f"- {c}" for c in criteria_desc) + "\n\n"
-        "以下のJSON形式で出力してください:\n"
-        "{\n"
-        '  "quality_gate_passed": true,\n'
-        '  "quality_gate_issues": [],\n'
-        f'  "scores": {score_template},\n'
-        '  "summaries": {"L2": "講評..."},\n'
-        '  "findings": [\n'
-        '    {"criterion_id": "L2", "label": "短い問題名", "excerpt": "本文からの抜粋", '
-        '"message": "読みづらさの理由", "suggestion": "読みやすい改善案"}\n'
-        "  ]\n"
-        "}\n\n"
+        f"【元の依頼】: {task_prompt or '指定なし'}\n\n"
+        "明確な意味的欠陥がある場合のみ、以下の極小JSON形式で最大5件返してください（問題なければ空配列）:\n"
+        '{"issues": [{"axis": "L2", "severity": "minor または major", '
+        '"excerpt": "本文からの短い抜粋", "reason": "1文の理由", "suggestion": "短い改善案"}]}\n\n'
         f"--- 対象テキスト ---\n{text}\n--- ここまで ---"
     )
 
     result = llm_caller(_SINGLE_DOC_SYSTEM_PROMPT, user_prompt, config)
     report.llm_judge = result
 
-    if not result.get("quality_gate_passed", True):
-        report.quality_gate.passed = False
-        report.quality_gate.source = "llm_judge"
-        for issue in result.get("quality_gate_issues", []):
-            report.quality_gate.issues.append(str(issue))
+    # Primary minimal mode: capped excerpt-backed semantic defect penalties on top of local scores
+    if isinstance(result.get("issues"), list):
+        axis_penalties: dict[str, float] = {"L1": 0.0, "L2": 0.0, "L3": 0.0, "L4": 0.0}
+        for item in result["issues"][:5]:
+            if not isinstance(item, dict):
+                continue
+            cid = str(item.get("axis") or item.get("criterion_id") or "L2").strip().upper()
+            if cid not in axis_penalties:
+                continue
+            sev_raw = str(item.get("severity", "minor")).strip().lower()
+            is_major = sev_raw in ("major", "high")
+            axis_penalties[cid] += 0.35 if is_major else 0.15
 
+            excerpt = str(item.get("excerpt", "")).strip()
+            pos = text.find(excerpt[:20]) if excerpt else -1
+            line_no = text[:pos].count("\n") + 1 if pos >= 0 else 1
+            report.findings.append(
+                SpanFinding(
+                    criterion_id=cid,
+                    rule_id="llm_semantic_defect",
+                    label="意味的読みづらさ (LLM補助)",
+                    excerpt=excerpt or "(文脈指摘)",
+                    line=line_no,
+                    message=str(item.get("reason") or item.get("message") or ""),
+                    suggestion=str(item.get("suggestion", "")),
+                    severity="high" if is_major else "warning",
+                )
+            )
+            if cid in report.criteria:
+                report.criteria[cid].findings_count += 1
+
+        for cid, c_obj in report.criteria.items():
+            pen = round(min(0.60, axis_penalties.get(cid, 0.0)), 2)
+            c_obj.metrics["local_score"] = c_obj.score
+            c_obj.metrics["llm_semantic_penalty"] = pen
+            if pen > 0:
+                adjusted = round(max(0.0, c_obj.score - pen), 2)
+                c_obj.score = adjusted
+                c_obj.grade = score_to_grade(adjusted)
+                c_obj.slop_intensity = round((1.0 - adjusted / 2.0) * 100.0, 1)
+            c_obj.source = "hybrid"
+        return report
+
+    # Legacy fallback if a custom caller returns full axis `scores`
     llm_scores: dict[str, Any] = result.get("scores", {})
     llm_summaries: dict[str, Any] = result.get("summaries", {})
-    llm_weights = {
-        "L1": 0.55,
-        "L2": 0.55,
-        "L3": 0.65,
-        "L4": 0.45,
-        "P1": 0.65,
-    }
-
+    w_llm = 0.25  # Keep local scoring dominant (75% local / 25% LLM)
     for cid, c_obj in report.criteria.items():
         if cid in llm_scores:
             raw_llm = max(0.0, min(2.0, float(llm_scores[cid])))
-            w_llm = llm_weights.get(cid, 0.50)
             blended = round(c_obj.score * (1.0 - w_llm) + raw_llm * w_llm, 2)
             c_obj.metrics["local_score"] = c_obj.score
             c_obj.metrics["llm_judge_score"] = raw_llm
@@ -156,7 +189,7 @@ def apply_llm_judge_to_document(
             if cid in llm_summaries and llm_summaries[cid]:
                 c_obj.summary = str(llm_summaries[cid])
 
-    for f in result.get("findings", [])[:8]:
+    for f in result.get("findings", [])[:5]:
         cid = str(f.get("criterion_id", "L2"))
         excerpt = str(f.get("excerpt", "")).strip()
         pos = text.find(excerpt[:20]) if excerpt else -1
@@ -165,7 +198,7 @@ def apply_llm_judge_to_document(
             SpanFinding(
                 criterion_id=cid,
                 rule_id="llm_judge_span",
-                label=str(f.get("label", "LLM採点指摘")),
+                label=str(f.get("label", "LLM補助指摘")),
                 excerpt=excerpt or "(全体傾向)",
                 line=line_no,
                 message=str(f.get("message", "")),

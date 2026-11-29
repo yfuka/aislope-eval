@@ -44,6 +44,31 @@ _PERSONAL_PRONOUNS = frozenset(
 _DEMONSTRATIVE_PRONOUNS = frozenset({"これ", "それ", "あれ", "これら", "それら"})
 _DEMONSTRATIVE_STARTS = ("これ", "それ", "その", "この", "これら", "それら")
 _ADVERSATIVE_MARKERS = frozenset({"が", "けれど", "けれども", "けど", "ものの", "ながら", "のに"})
+_KATAKANA_WORD_RE = re.compile(r"[\u30A1-\u30F6][\u30A1-\u30F6ー]{2,}")
+# Detects redundant English glosses attached to Japanese labels/prose, e.g. '比較検討 (Alternatives)'
+# while ignoring technical acronyms/standards like '(API)', '(HTTP 429)', '(ISO 8601)', '(UTF-8)'.
+_REDUNDANT_EN_GLOSS_RE = re.compile(
+    r"[\u3040-\u30FF\u4E00-\u9FFF]{2,}\s*[（(]\s*([A-Z][a-z]{3,}(?:\s+[A-Za-z][a-z]{2,}){0,3})\s*[）)]"
+)
+_EN_HEADING_RE = re.compile(r"^[A-Za-z][A-Za-z0-9\s\-/:]{2,}$")
+_JA_CHAR_RE = re.compile(r"[\u3040-\u30FF\u4E00-\u9FFF]")
+_ORTHO_VARIANT_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("行う", "行なう"),
+    ("できる", "出来る"),
+    ("すべて", "全て"),
+    ("さらに", "更に"),
+    ("および", "及び"),
+    ("または", "又は"),
+    ("すでに", "既に"),
+    ("あらかじめ", "予め"),
+    ("ください", "下さい"),
+    ("わかる", "分かる"),
+    ("なお", "尚"),
+    ("ただし", "但し"),
+    ("もっとも", "最も"),
+    ("たとえば", "例えば"),
+    ("それぞれ", "夫々"),
+)
 
 
 _DICT_LOCK = threading.Lock()
@@ -86,16 +111,26 @@ class JapaneseAnalysisResult:
     noun_no_chain_count: int = 0
     compound_noun_chain_count: int = 0
     long_kanji_compound_count: int = 0
+    non_jis_kanji_count: int = 0
+    orthographic_variant_count: int = 0
+    redundant_en_gloss_count: int = 0
     max_sentence_chars: int = 0
+    mean_sentence_chars: float = 0.0
+    semi_overlong_sentence_ratio: float = 0.0
     overlong_sentence_count: int = 0
     severe_overlong_sentence_count: int = 0
     no_comma_long_clause_count: int = 0
     adversative_chain_count: int = 0
+    nominal_ending_ratio: float = 0.0
+    novel_lemma_ratio: float = 1.0
     pronoun_per_1k: float = 0.0
     personal_pronoun_per_1k: float = 0.0
     demonstrative_per_1k: float = 0.0
     initial_demonstrative_ratio: float = 0.0
     initial_connective_ratio: float = 0.0
+    topic_jump_ratio: float = 0.0
+    topic_jump_pairs: int = 0
+    para_initial_demonstrative_count: int = 0
     sentence_mora_counts: list[int] = field(default_factory=list)
     sentence_mora_mean: float = 0.0
     sentence_mora_cv: float = 0.0
@@ -128,8 +163,32 @@ def _classify_sentence_ending(morphemes: list) -> tuple[str, str]:
 
     if any(
         surfaces.endswith(sfx)
-        for sfx in ("ます", "ました", "ません", "ましょう", "です", "でした", "でしょう", "ございます")
+        for sfx in (
+            "ます",
+            "ました",
+            "ません",
+            "ましょう",
+            "です",
+            "でした",
+            "でしょう",
+            "ございます",
+            "ございました",
+            "ございません",
+            "ください",
+            "下さい",
+            "くださいませ",
+            "でしょうか",
+            "ですか",
+            "ますか",
+            "ませんか",
+            "でしたか",
+            "ましたか",
+        )
     ):
+        if surfaces.endswith(("ください", "下さい", "くださいませ")):
+            return ("〜ください", "polite")
+        if surfaces.endswith(("ですか", "ますか", "ませんか", "でしょうか", "でしたか", "ましたか")):
+            return ("丁寧疑問", "polite")
         if surfaces.endswith("できます") or surfaces.endswith("可能です"):
             return ("可能・できます系", "polite")
         if surfaces.endswith("られます") or surfaces.endswith("われます"):
@@ -144,10 +203,19 @@ def _classify_sentence_ending(morphemes: list) -> tuple[str, str]:
 
     if surfaces.endswith("である") or surfaces.endswith("であった"):
         return ("〜である", "plain")
-    if last_surf in ("だ", "た") or last_pos in ("動詞", "形容詞", "助動詞"):
-        if last_norm in ("だ", "た"):
-            return (f"常体({last_surf})", "plain")
-        return (f"常体({last_pos})", "plain")
+    if surfaces.endswith(("ている", "ており", "てある")):
+        return ("〜ている", "plain")
+    if surfaces.endswith(("できる", "可能だ")):
+        return ("〜できる", "plain")
+    if surfaces.endswith("する"):
+        return ("〜する", "plain")
+    if last_surf == "だ" or last_norm == "だ":
+        return ("〜だ", "plain")
+    if last_surf == "た" or last_norm == "た":
+        return ("〜た", "plain")
+    if last_pos in ("動詞", "形容詞", "助動詞"):
+        # Distinct native predicates (防ぐ/保つ/返す/ある etc.) are not monotonous repetitions.
+        return ("常体一般", "plain")
     if last_pos == "名詞":
         return ("体言止め", "other")
     return ("その他", "other")
@@ -160,6 +228,7 @@ def analyze_japanese_prose(
     line_lookup_fn,
     *,
     all_sentences: list[str] | None = None,
+    prose_paragraph_sent_counts: list[int] | None = None,
 ) -> JapaneseAnalysisResult:
     tokenizer = get_tokenizer()
     scale_1k = max(char_count, 1) / 1000.0
@@ -177,6 +246,8 @@ def analyze_japanese_prose(
     noun_no_chain_count = 0
     compound_noun_chain_count = 0
     max_sentence_chars = 0
+    sent_char_lens: list[int] = []
+    semi_overlong_count = 0
     overlong_sentence_count = 0
     severe_overlong_sentence_count = 0
     no_comma_long_clause_count = 0
@@ -184,6 +255,7 @@ def analyze_japanese_prose(
 
     mora_counts: list[int] = []
     endings: list[str] = []
+    all_endings: list[str] = []
     polite_count = 0
     plain_count = 0
     pos_templates: list[str] = []
@@ -210,6 +282,76 @@ def analyze_japanese_prose(
             )
         )
 
+    # Non-JIS (CP932 unencodable) kanji detector: catches simplified Chinese / mojibake chars (e.g. 忇)
+    non_jis_hits: list[tuple[str, int]] = []
+    seen_non_jis: set[str] = set()
+    for m in _KANJI_CHAR_RE.finditer(stripped_code_text):
+        ch = m.group(0)
+        try:
+            ch.encode("cp932")
+        except UnicodeEncodeError:
+            non_jis_hits.append((ch, m.start()))
+            if ch not in seen_non_jis and len(seen_non_jis) < 3:
+                seen_non_jis.add(ch)
+                ctx_start = max(0, m.start() - 6)
+                ctx_end = min(len(stripped_code_text), m.end() + 6)
+                findings.append(
+                    SpanFinding(
+                        criterion_id="L1",
+                        rule_id="ja_non_jis_kanji",
+                        label="非標準漢字・簡体字の混入",
+                        excerpt=stripped_code_text[ctx_start:ctx_end].strip(),
+                        line=line_lookup_fn(m.start()),
+                        message=f"日本語標準外（非JIS）の漢字『{ch}』が混入しており、誤字・文字化けとして引っかかります。",
+                        suggestion="標準的な日本語漢字（常用漢字・JIS第1/第2水準）へ修正します。",
+                        severity="high",
+                    )
+                )
+    non_jis_kanji_count = len(non_jis_hits)
+
+    # Intra-document orthographic variant detector (katakana trailing 'ー' pairs + kana/kanji pairs)
+    variant_pairs: list[str] = []
+    kata_words = set(_KATAKANA_WORD_RE.findall(stripped_code_text))
+    for w in sorted(kata_words):
+        if w.endswith("ー") and len(w) >= 4 and w[:-1] in kata_words:
+            variant_pairs.append(f"{w[:-1]} / {w}")
+    for group in _ORTHO_VARIANT_GROUPS:
+        present = [form for form in group if form in stripped_code_text]
+        if len(present) >= 2:
+            variant_pairs.append(" / ".join(present))
+    orthographic_variant_count = len(variant_pairs)
+    for pair_str in variant_pairs[:3]:
+        findings.append(
+            SpanFinding(
+                criterion_id="L1",
+                rule_id="ja_orthographic_variant",
+                label="同一文書内の表記揺れ",
+                excerpt=pair_str,
+                line=1,
+                message=f"1つの文書内で『{pair_str}』のように表記が揺れています。",
+                suggestion="技術文書では同じ語の表記をどちらかに統一します。",
+                severity="warning",
+            )
+        )
+
+    # Redundant English gloss detector (e.g., '比較検討 (Alternatives)', 'トレードオフ (Consequences)')
+    en_gloss_matches = list(_REDUNDANT_EN_GLOSS_RE.finditer(stripped_code_text))
+    redundant_en_gloss_count = len(en_gloss_matches)
+    if redundant_en_gloss_count >= 2:
+        for gm in en_gloss_matches[:3]:
+            findings.append(
+                SpanFinding(
+                    criterion_id="L1",
+                    rule_id="ja_redundant_en_gloss",
+                    label="不要な英語カッコ併記",
+                    excerpt=gm.group(0).strip(),
+                    line=line_lookup_fn(gm.start()),
+                    message="日本語で十分意味が通じる語に一般的な英訳がカッコ併記され、視認性が煩雑になっています。",
+                    suggestion="固有の規格名・API名・略語以外は日本語表記だけに絞ります。",
+                    severity="info",
+                )
+            )
+
     prose_set_counts: dict[str, int] = {}
     for ps in prose_sentences:
         prose_set_counts[ps] = prose_set_counts.get(ps, 0) + 1
@@ -225,8 +367,12 @@ def analyze_japanese_prose(
 
         compact_sent = re.sub(r"\s+", "", sent)
         sent_len = len(compact_sent)
+        if sent_len > 0:
+            sent_char_lens.append(sent_len)
         if sent_len > max_sentence_chars:
             max_sentence_chars = sent_len
+        if 75 <= sent_len < 100:
+            semi_overlong_count += 1
 
         if sent_len >= 130:
             severe_overlong_sentence_count += 1
@@ -438,17 +584,17 @@ def analyze_japanese_prose(
 
         # Rhythm & ending statistics use prose sentences when available
         is_prose = prose_set_counts.get(sent, 0) > 0
+        ending_sig, style = _classify_sentence_ending(morphemes)
+        all_endings.append(ending_sig)
         if is_prose:
             prose_set_counts[sent] -= 1
             mora_counts.append(sent_morae)
-            ending_sig, style = _classify_sentence_ending(morphemes)
             endings.append(ending_sig)
             if style == "polite":
                 polite_count += 1
             elif style == "plain":
                 plain_count += 1
-        else:
-            _, style = _classify_sentence_ending(morphemes)
+        elif not prose_sentences:
             if style == "polite":
                 polite_count += 1
             elif style == "plain":
@@ -464,16 +610,26 @@ def analyze_japanese_prose(
         else 0.0
     )
 
-    max_streak = 1 if endings else 0
-    cur_streak = 1
+    _NON_MONOTONOUS_ENDINGS = ("その他", "常体一般", "体言止め")
+    max_streak = 0
+    max_streak_sig = ""
+    cur_streak = 0
+    prev_sig = ""
     same_pairs = 0
-    for i in range(1, len(endings)):
-        if endings[i] == endings[i - 1] and endings[i] != "その他":
+    for sig in endings:
+        if sig in _NON_MONOTONOUS_ENDINGS:
+            cur_streak = 0
+            prev_sig = ""
+            continue
+        if sig == prev_sig:
             cur_streak += 1
             same_pairs += 1
-            max_streak = max(max_streak, cur_streak)
         else:
             cur_streak = 1
+            prev_sig = sig
+        if cur_streak > max_streak:
+            max_streak = cur_streak
+            max_streak_sig = sig
 
     if max_streak >= 4:
         findings.append(
@@ -481,10 +637,10 @@ def analyze_japanese_prose(
                 criterion_id="L2",
                 rule_id="ja_same_ending_streak",
                 label="同じ文末パターンの連続",
-                excerpt=f"同一文末（{endings[0] if endings else ''}等）が最大{max_streak}文連続",
+                excerpt=f"同一文末（{max_streak_sig}）が最大{max_streak}文連続",
                 line=1,
-                message=f"同じ文末の形が{max_streak}回連続しており、単調で読み進めにくくなっています。",
-                suggestion="動詞止め・過去形や複文への結合を適度に混ぜます。",
+                message=f"同じ文末の形（{max_streak_sig}）が{max_streak}回連続しており、単調で読み進めにくくなっています。",
+                suggestion="述語の表現を変えたり複文へつないだりして単調さを避けます。",
                 severity="warning",
             )
         )
@@ -501,13 +657,13 @@ def analyze_japanese_prose(
     if style_mix:
         findings.append(
             SpanFinding(
-                criterion_id="P1",
+                criterion_id="L2",
                 rule_id="ja_style_mix",
                 label="敬体（です・ます）と常体（だ・である）の混在",
                 excerpt=f"丁寧語 {polite_count}文 / 常体 {plain_count}文",
                 line=1,
-                message="1つの文章内で『です・ます調』と『だ・である調』が不自然に混ざっています。",
-                suggestion="読者と媒体に合わせて文体をどちらかに統一します。",
+                message="1つの文章の散文内で『です・ます調』と『だ・である調』が混ざっており、読み心地に引っかかりが生じています。",
+                suggestion="文書全体で敬体または常体のどちらかに文体を統一します。",
                 severity="warning",
             )
         )
@@ -516,6 +672,62 @@ def analyze_japanese_prose(
     noun_ratio = round(noun_count / content_total, 3) if content_total > 0 else 0.0
     comma_count = stripped_code_text.count("、") + stripped_code_text.count("，")
     sent_denom = max(len(structural_sentences), 1)
+
+    # Coh-Metrix-style adjacent topic continuity within prose paragraphs (or all sentences fallback)
+    prose_lemma_sets: list[set[str]] = []
+    if prose_sentences:
+        for ps in prose_sentences:
+            lems: set[str] = set()
+            for m in tokenizer.tokenize(ps, SplitMode.B):
+                if m.part_of_speech()[0] in ("名詞", "動詞", "形容詞", "形状詞"):
+                    lems.add(m.normalized_form())
+            prose_lemma_sets.append(lems)
+
+    adj_total_pairs = 0
+    adj_jump_pairs = 0
+    para_init_demo = 0
+    if prose_paragraph_sent_counts and sum(prose_paragraph_sent_counts) == len(prose_lemma_sets):
+        offset = 0
+        for p_idx, cnt in enumerate(prose_paragraph_sent_counts):
+            if p_idx >= 1 and offset < len(prose_sentences):
+                p_first = re.sub(r"\s+", "", prose_sentences[offset])
+                if p_first.startswith(_DEMONSTRATIVE_STARTS):
+                    para_init_demo += 1
+            for j in range(offset, offset + cnt - 1):
+                a, b = prose_lemma_sets[j], prose_lemma_sets[j + 1]
+                if len(a) >= 2 and len(b) >= 2:
+                    adj_total_pairs += 1
+                    if not (a & b):
+                        adj_jump_pairs += 1
+            offset += cnt
+    elif len(content_lemmas_per_sent) >= 4:
+        for j in range(len(content_lemmas_per_sent) - 1):
+            a, b = content_lemmas_per_sent[j], content_lemmas_per_sent[j + 1]
+            if len(a) >= 2 and len(b) >= 2:
+                adj_total_pairs += 1
+                if not (a & b):
+                    adj_jump_pairs += 1
+
+    topic_jump_ratio = round(adj_jump_pairs / adj_total_pairs, 3) if adj_total_pairs >= 3 else 0.0
+
+    # Continuous information novelty rate across sentences (detects verbose restatement padding)
+    seen_lemmas: set[str] = set()
+    novel_rates: list[float] = []
+    for s_idx, s_lems in enumerate(content_lemmas_per_sent):
+        if len(s_lems) < 3:
+            seen_lemmas.update(s_lems)
+            continue
+        if s_idx >= 1:
+            novel = len(s_lems - seen_lemmas) / len(s_lems)
+            novel_rates.append(novel)
+        seen_lemmas.update(s_lems)
+    novel_lemma_ratio = round(statistics.mean(novel_rates), 3) if len(novel_rates) >= 5 else 1.0
+
+    mean_sentence_chars = round(statistics.mean(sent_char_lens), 1) if sent_char_lens else 0.0
+    semi_overlong_ratio = round(semi_overlong_count / max(len(sent_char_lens), 1), 3)
+    nominal_ending_ratio = round(
+        sum(1 for e in all_endings if e == "体言止め") / max(len(all_endings), 1), 3
+    )
 
     return JapaneseAnalysisResult(
         token_count=total_tokens,
@@ -526,16 +738,26 @@ def analyze_japanese_prose(
         noun_no_chain_count=noun_no_chain_count,
         compound_noun_chain_count=compound_noun_chain_count,
         long_kanji_compound_count=long_kanji_count,
+        non_jis_kanji_count=non_jis_kanji_count,
+        orthographic_variant_count=orthographic_variant_count,
+        redundant_en_gloss_count=redundant_en_gloss_count,
         max_sentence_chars=max_sentence_chars,
+        mean_sentence_chars=mean_sentence_chars,
+        semi_overlong_sentence_ratio=semi_overlong_ratio,
         overlong_sentence_count=overlong_sentence_count,
         severe_overlong_sentence_count=severe_overlong_sentence_count,
         no_comma_long_clause_count=no_comma_long_clause_count,
         adversative_chain_count=adversative_chain_count,
+        nominal_ending_ratio=nominal_ending_ratio,
+        novel_lemma_ratio=novel_lemma_ratio,
         pronoun_per_1k=round((personal_pronoun_count + demo_pronoun_count) / scale_1k, 2),
         personal_pronoun_per_1k=round(personal_pronoun_count / scale_1k, 2),
         demonstrative_per_1k=round(demo_pronoun_count / scale_1k, 2),
         initial_demonstrative_ratio=round(initial_demo_sents / sent_denom, 3),
         initial_connective_ratio=round(initial_connective_sents / sent_denom, 3),
+        topic_jump_ratio=topic_jump_ratio,
+        topic_jump_pairs=adj_jump_pairs,
+        para_initial_demonstrative_count=para_init_demo,
         sentence_mora_counts=mora_counts,
         sentence_mora_mean=mora_mean,
         sentence_mora_cv=mora_cv,
