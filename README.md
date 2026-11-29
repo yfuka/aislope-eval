@@ -101,7 +101,7 @@ uv run aislop-eval --help
 
 ブラウザ上で **①テキスト診断、②A/B比較、③モデルAPI生成＆ベンチマーク、④重みシミュレーター付きリーダーボード、⑤評価データセット閲覧** が使えます。
 
-- **最新主要モデルのGUI選択**: Google (`Gemini 4 Carbon / Neon / Argon / Hydrogen`, `Gemini 3.8 / 3.6 Flash`, `Gemini 3.5 Flash-Lite`)、OpenAI (`GPT-6.2 Astra / Sol`, `GPT-6.1 Terra`, `GPT-6 Luna`)、Anthropic (`Claude Fable 5.2`, `Claude Opus / Sonnet / Haiku 5.5`)、**OpenRouter** (`openai/gpt-6.2-sol`, `openai/gpt-6.1-terra`, `anthropic/claude-sonnet-5-5`, `google/gemini-4-neon` 等) をチェックボックス／ドロップダウンから直接選択でき、Ollama や任意モデルID（OpenRouterスラッグの直入力含む）の併用も可能です。
+- **最新主要モデルのGUI選択**: Google (`Gemini 4 Carbon / Neon / Argon / Hydrogen`, `Gemini 3.8 / 3.6 Flash`, `Gemini 3.5 Flash-Lite`)、OpenAI (`GPT-6.2 Astra / Sol`, `GPT-6.1 Terra`, `GPT-6 Luna`)、Anthropic (`Claude Fable 5.2`, `Claude Opus / Sonnet / Haiku 5.5`)、**OpenRouter**（上記3社の全15モデルをベンダー別に同構成で収録＋Qwen / DeepSeek / Grok / Llama / Mistral、ワンクリックの「OpenRouter 3社バランス／フラッグシップ」や「選択中の3社をOpenRouterへ切替」にも対応）をチェックボックス／ドロップダウンから直接選択でき、Ollama や任意モデルID（OpenRouterスラッグの直入力含む）の併用も可能です。
 - **接続先・`.env` 状態の可視化**: 各プロバイダカードに現在の接続先ホストと認証キーの読み込み元（`.env` / シェル環境変数）を表示し、`.env` 再読み込みやシェル上書きの検知に対応しています。
 - **並列実行＆リアルタイム実行ステータス表示**: 複数モデル・複数課題の API 生成および LLM 採点を並列実行（既定 `max_workers=4`、GUI・CLI から `1〜16` で調整可能。クラウド API 推奨: 4〜8、ローカル Ollama 推奨: 1〜2）でき、全体進捗バー・経過時間・残り時間目安・モデル別進捗・同時実行中タスク・リアルタイムログ表示および実行中断ボタンに対応しています。
 - **推論パラメータの既定値維持＆カスタマイズ**: 推論パラメータ（`Reasoning / Thinking Effort`, `Temperature`, `Top-P`, `Top-K`, `Max Tokens`, `Seed`, `Penalty`, `System Prompt`, 追加JSON）は基本すべて **各モデルの既定値**（未送信）で動作し、必要な項目だけGUI・CLIから自由にカスタマイズできます。

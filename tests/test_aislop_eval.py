@@ -1680,3 +1680,80 @@ def test_mqm_single_formula_scoring_transparency_and_length_invariance() -> None
     # Short text (<500 chars) does not explode via small-denominator division
     s_200, _, _, _ = score_axis_from_findings([dummy_high], 200)
     assert s_200 == 1.7
+
+
+def test_openrouter_mirrors_all_three_providers_and_gui_quick_helpers() -> None:
+    from aislop_eval.llm.providers import (
+        DEFAULT_MODELS,
+        DIRECT_CLOUD_PROVIDERS,
+        MODEL_CATALOG,
+        get_openrouter_grouped_presets,
+        to_openrouter_model_id,
+        to_openrouter_spec,
+    )
+    from aislop_eval.web.app import (
+        _QUICK_PRESET_BALANCED,
+        _QUICK_PRESET_FLAGSHIP,
+        _QUICK_PRESET_OPENROUTER,
+        _QUICK_PRESET_OPENROUTER_FLAGSHIP,
+        _convert_selected_presets_to_openrouter,
+        _get_judge_model_dropdown_options,
+    )
+
+    or_by_id = {p.model_id: p for p in MODEL_CATALOG["openrouter"]}
+    or_specs = {p.spec for p in MODEL_CATALOG["openrouter"]}
+    or_judge_opts = _get_judge_model_dropdown_options("openrouter")
+
+    # Every single model in Google / OpenAI / Anthropic has an exact OpenRouter counterpart
+    for prov in DIRECT_CLOUD_PROVIDERS:
+        for preset in MODEL_CATALOG[prov]:
+            or_id = to_openrouter_model_id(prov, preset.model_id)
+            assert or_id in or_by_id, f"Missing OpenRouter preset for {preset.spec} ({or_id})"
+            assert or_id in or_judge_opts
+            mirrored = or_by_id[or_id]
+            assert mirrored.display_name == preset.display_name
+            assert mirrored.reasoning_efforts == preset.reasoning_efforts
+            assert to_openrouter_spec(preset.spec) == mirrored.spec
+
+    # Specific Anthropic dot-version slugs and Google/OpenAI full coverage
+    assert to_openrouter_model_id("anthropic", "claude-fable-5-2") == "anthropic/claude-fable-5.2"
+    assert to_openrouter_model_id("anthropic", "claude-opus-5-5") == "anthropic/claude-opus-5.5"
+    assert to_openrouter_model_id("anthropic", "claude-sonnet-5-5") == "anthropic/claude-sonnet-5.5"
+    assert to_openrouter_model_id("anthropic", "claude-haiku-5-5") == "anthropic/claude-haiku-5.5"
+    assert to_openrouter_model_id("gemini", "gemini-4-carbon") == "google/gemini-4-carbon"
+    assert to_openrouter_model_id("openai", "gpt-6.2-astra") == "openai/gpt-6.2-astra"
+    assert to_openrouter_spec("ollama:qwen2.5:7b") is None
+
+    # OpenRouter default model exists in catalog
+    assert DEFAULT_MODELS["openrouter"] in or_by_id
+
+    # Vendor grouping covers every OpenRouter preset cleanly in 4 sections
+    grouped = get_openrouter_grouped_presets()
+    assert [g[0] for g in grouped] == ["gemini", "openai", "anthropic", "other"]
+    flattened = tuple(p for _, _, ps in grouped for p in ps)
+    assert flattened == MODEL_CATALOG["openrouter"]
+    for idx, prov in enumerate(DIRECT_CLOUD_PROVIDERS):
+        assert len(grouped[idx][2]) == len(MODEL_CATALOG[prov])
+
+    # Quick presets for OpenRouter exactly match balanced/flagship 3-provider sets and exist as GUI checkboxes
+    assert len(_QUICK_PRESET_OPENROUTER) == len(_QUICK_PRESET_BALANCED) == 3
+    assert len(_QUICK_PRESET_OPENROUTER_FLAGSHIP) == len(_QUICK_PRESET_FLAGSHIP) == 3
+    assert set(_QUICK_PRESET_OPENROUTER) <= or_specs
+    assert set(_QUICK_PRESET_OPENROUTER_FLAGSHIP) <= or_specs
+    assert "openrouter:anthropic/claude-sonnet-5.5" in _QUICK_PRESET_OPENROUTER
+    assert "openrouter:anthropic/claude-opus-5.5" in _QUICK_PRESET_OPENROUTER_FLAGSHIP
+
+    # One-click conversion from direct 3-provider selection to OpenRouter deduplicates cleanly
+    converted = _convert_selected_presets_to_openrouter(
+        [
+            "gemini:gemini-4-carbon",
+            "openai:gpt-6.2-astra",
+            "anthropic:claude-fable-5-2",
+            "openrouter:openai/gpt-6.2-astra",
+        ]
+    )
+    assert converted == [
+        "openrouter:google/gemini-4-carbon",
+        "openrouter:openai/gpt-6.2-astra",
+        "openrouter:anthropic/claude-fable-5.2",
+    ]

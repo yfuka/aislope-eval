@@ -42,14 +42,18 @@ from aislop_eval.llm.judge import (
 from aislop_eval.llm.providers import (
     CLOUD_PROVIDERS,
     DEFAULT_MODELS,
+    DIRECT_CLOUD_PROVIDERS,
     MODEL_CATALOG,
     PROVIDER_LABELS,
     ModelEndpointConfig,
+    ModelPreset,
     get_env_diagnostics,
+    get_openrouter_grouped_presets,
     get_provider_model_options,
     get_provider_status,
     is_provider_configured,
     reload_dotenv,
+    to_openrouter_spec,
 )
 from aislop_eval.reporting.human_sheet import generate_blind_human_sheet
 from aislop_eval.reporting.markdown import (
@@ -220,6 +224,13 @@ _PROVIDER_ACCENT: dict[str, tuple[str, str]] = {
     "openrouter": ("border-violet-500", "violet"),
 }
 
+_OPENROUTER_GROUP_TITLE_CLASS: dict[str, str] = {
+    "gemini": "text-blue-700 border-blue-400",
+    "openai": "text-emerald-700 border-emerald-400",
+    "anthropic": "text-amber-700 border-amber-500",
+    "other": "text-violet-700 border-violet-400",
+}
+
 _QUICK_PRESET_BALANCED: tuple[str, ...] = (
     f"gemini:{DEFAULT_MODELS['gemini']}",
     f"openai:{DEFAULT_MODELS['openai']}",
@@ -232,10 +243,12 @@ _QUICK_PRESET_FLAGSHIP: tuple[str, ...] = (
     "anthropic:claude-opus-5-5",
 )
 
-_QUICK_PRESET_OPENROUTER: tuple[str, ...] = (
-    "openrouter:openai/gpt-6.2-sol",
-    "openrouter:anthropic/claude-sonnet-5-5",
-    "openrouter:google/gemini-4-neon",
+_QUICK_PRESET_OPENROUTER: tuple[str, ...] = tuple(
+    sp for sp in (to_openrouter_spec(s) for s in _QUICK_PRESET_BALANCED) if sp is not None
+)
+
+_QUICK_PRESET_OPENROUTER_FLAGSHIP: tuple[str, ...] = tuple(
+    sp for sp in (to_openrouter_spec(s) for s in _QUICK_PRESET_FLAGSHIP) if sp is not None
 )
 
 
@@ -347,6 +360,17 @@ def _collect_target_specs(selected_presets: list[str], custom_spec_text: str) ->
         if cleaned not in specs:
             specs.append(cleaned)
     return specs
+
+
+def _convert_selected_presets_to_openrouter(selected_specs: list[str] | set[str]) -> list[str]:
+    """Convert selected direct-API specs (Gemini/OpenAI/Anthropic) into OpenRouter equivalents."""
+    converted: list[str] = []
+    for sp in selected_specs:
+        or_spec = to_openrouter_spec(sp)
+        target = or_spec if or_spec is not None else sp
+        if target not in converted:
+            converted.append(target)
+    return converted
 
 
 def _preview_target_spec_badge(spec: str) -> tuple[str, str, bool]:
@@ -2186,6 +2210,65 @@ def create_web_app(leaderboard_path: str | Path = DEFAULT_LEADERBOARD_PATH) -> N
                         cb.value = sp in selected_preset_state
                     _refresh_selected_summary()
 
+                def _switch_selected_to_openrouter() -> None:
+                    current = _ordered_selected_presets()
+                    converted = _convert_selected_presets_to_openrouter(current)
+                    if not current or converted == current:
+                        ui.notify(
+                            "変換対象の Google / OpenAI / Anthropic モデルを先に選択してください",
+                            type="info",
+                        )
+                        return
+                    _apply_preset_selection(tuple(converted))
+                    ui.notify(
+                        f"選択中のモデルを OpenRouter 経由に切り替えました（{len(converted)}件）",
+                        type="positive",
+                    )
+
+                def _render_preset_checkbox_row(
+                    preset: ModelPreset,
+                    *,
+                    strip_openrouter_prefix: bool = False,
+                ) -> None:
+                    desc = (
+                        preset.description.removeprefix("OpenRouter経由・")
+                        if strip_openrouter_prefix
+                        else preset.description
+                    )
+                    with ui.row().classes("w-full items-start gap-1 no-wrap py-0.5"):
+                        cb = ui.checkbox(
+                            value=(preset.spec in selected_preset_state),
+                            on_change=lambda e, s=preset.spec: _on_checkbox_toggle(s, bool(e.value)),
+                        ).props("dense")
+                        model_checkboxes[preset.spec] = cb
+                        with ui.column().classes("gap-0 flex-1 min-w-0"):
+                            with ui.row().classes("items-center gap-1.5 flex-wrap"):
+                                ui.label(preset.display_name).classes("text-xs font-semibold text-slate-800")
+                                ui.label(preset.model_id).classes("text-[11px] font-mono text-slate-400 break-all")
+                            ui.label(desc).classes("text-[11px] text-slate-500 leading-tight")
+
+                def _render_provider_status_meta(st: Any) -> None:
+                    conn_parts = [f"接続先: {st.endpoint_host}"]
+                    if st.key_source:
+                        conn_parts.append(st.key_source)
+                    elif st.is_custom_base_url and st.base_url_source:
+                        conn_parts.append(st.base_url_source)
+                    ui.label(" / ".join(conn_parts)).classes(
+                        "text-[11px] font-mono text-slate-500 mb-1.5 break-all"
+                    )
+                    for warn_msg in st.warnings:
+                        ui.label(f"⚠️ {warn_msg}").classes(
+                            "text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-1 mb-1.5"
+                        )
+
+                def _render_provider_badge(st: Any) -> None:
+                    if st.configured and st.key_source:
+                        ui.badge("設定済", color="green").props("dense")
+                    elif st.configured:
+                        ui.badge("カスタムURL設定済", color="teal").props("dense")
+                    else:
+                        ui.badge("キー未設定 (.env)", color="grey").props("dense outline")
+
                 def _render_provider_cards(diag: dict[str, Any]) -> None:
                     if provider_cards_box is None:
                         return
@@ -2193,47 +2276,56 @@ def create_web_app(leaderboard_path: str | Path = DEFAULT_LEADERBOARD_PATH) -> N
                     model_checkboxes.clear()
                     statuses = diag["providers"]
                     with provider_cards_box:
-                        with ui.element("div").classes("w-full grid grid-cols-1 md:grid-cols-2 gap-3"):
-                            for prov in CLOUD_PROVIDERS:
+                        # Row 1: Direct 3-company API cards side by side
+                        with ui.element("div").classes("w-full grid grid-cols-1 lg:grid-cols-3 gap-3"):
+                            for prov in DIRECT_CLOUD_PROVIDERS:
                                 border_cls, _ = _PROVIDER_ACCENT[prov]
                                 st = statuses[prov]
                                 with ui.card().classes(f"w-full p-3 border-t-4 {border_cls} bg-white"):
                                     with ui.row().classes("w-full items-center justify-between gap-2 mb-0.5"):
                                         ui.label(PROVIDER_LABELS[prov]).classes("text-sm font-bold text-slate-800")
-                                        if st.configured and st.key_source:
-                                            ui.badge("設定済", color="green").props("dense")
-                                        elif st.configured:
-                                            ui.badge("カスタムURL設定済", color="teal").props("dense")
-                                        else:
-                                            ui.badge("キー未設定 (.env)", color="grey").props("dense outline")
-
-                                    conn_parts = [f"接続先: {st.endpoint_host}"]
-                                    if st.key_source:
-                                        conn_parts.append(st.key_source)
-                                    elif st.is_custom_base_url and st.base_url_source:
-                                        conn_parts.append(st.base_url_source)
-                                    ui.label(" / ".join(conn_parts)).classes(
-                                        "text-[11px] font-mono text-slate-500 mb-1.5 break-all"
-                                    )
-
-                                    for warn_msg in st.warnings:
-                                        ui.label(f"⚠️ {warn_msg}").classes(
-                                            "text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-1 mb-1.5"
-                                        )
-
+                                        _render_provider_badge(st)
+                                    _render_provider_status_meta(st)
                                     with ui.column().classes("w-full gap-1"):
                                         for preset in MODEL_CATALOG[prov]:
-                                            with ui.row().classes("w-full items-start gap-1 no-wrap py-0.5"):
-                                                cb = ui.checkbox(
-                                                    value=(preset.spec in selected_preset_state),
-                                                    on_change=lambda e, s=preset.spec: _on_checkbox_toggle(s, bool(e.value)),
-                                                ).props("dense")
-                                                model_checkboxes[preset.spec] = cb
-                                                with ui.column().classes("gap-0 flex-1 min-w-0"):
-                                                    with ui.row().classes("items-center gap-1.5 flex-wrap"):
-                                                        ui.label(preset.display_name).classes("text-xs font-semibold text-slate-800")
-                                                        ui.label(preset.model_id).classes("text-[11px] font-mono text-slate-400")
-                                                    ui.label(preset.description).classes("text-[11px] text-slate-500 leading-tight")
+                                            _render_preset_checkbox_row(preset)
+
+                        # Row 2: Full-width OpenRouter card mirroring all 3 companies + additional vendors
+                        or_border_cls, _ = _PROVIDER_ACCENT["openrouter"]
+                        or_st = statuses["openrouter"]
+                        with ui.card().classes(f"w-full p-3 border-t-4 {or_border_cls} bg-white mt-3"):
+                            with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap mb-0.5"):
+                                with ui.row().classes("items-center gap-2 flex-wrap"):
+                                    ui.label(PROVIDER_LABELS["openrouter"]).classes("text-sm font-bold text-slate-800")
+                                    ui.label("他3社の全モデルを同じ並びで選択可能").classes(
+                                        "text-[11px] text-violet-700 bg-violet-50 border border-violet-200 rounded px-2 py-0.5"
+                                    )
+                                with ui.row().classes("items-center gap-2 flex-wrap"):
+                                    ui.button(
+                                        "選択中の3社をOpenRouterへ切替",
+                                        on_click=_switch_selected_to_openrouter,
+                                    ).props("outline dense size=sm color=purple")
+                                    _render_provider_badge(or_st)
+
+                            _render_provider_status_meta(or_st)
+
+                            with ui.element("div").classes("w-full grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3"):
+                                for group_key, group_label, group_presets in get_openrouter_grouped_presets():
+                                    title_cls = _OPENROUTER_GROUP_TITLE_CLASS.get(
+                                        group_key,
+                                        "text-slate-700 border-slate-300",
+                                    )
+                                    with ui.column().classes(
+                                        "w-full gap-1 bg-slate-50/70 border border-slate-200 rounded-lg p-2.5"
+                                    ):
+                                        ui.label(group_label).classes(
+                                            f"text-xs font-bold pl-2 border-l-4 mb-1 {title_cls}"
+                                        )
+                                        for preset in group_presets:
+                                            _render_preset_checkbox_row(
+                                                preset,
+                                                strip_openrouter_prefix=True,
+                                            )
 
                 def _refresh_env_and_cards(*, notify_msg: str | None = None) -> None:
                     diag = get_env_diagnostics()
@@ -2306,9 +2398,13 @@ def create_web_app(leaderboard_path: str | Path = DEFAULT_LEADERBOARD_PATH) -> N
                             on_click=lambda: _apply_preset_selection(_QUICK_PRESET_FLAGSHIP),
                         ).props("outline size=sm color=indigo")
                         ui.button(
-                            "OpenRouter 3社比較セット",
+                            "OpenRouter 3社バランス",
                             on_click=lambda: _apply_preset_selection(_QUICK_PRESET_OPENROUTER),
                         ).props("outline size=sm color=purple")
+                        ui.button(
+                            "OpenRouter 3社フラッグシップ",
+                            on_click=lambda: _apply_preset_selection(_QUICK_PRESET_OPENROUTER_FLAGSHIP),
+                        ).props("outline size=sm color=deep-purple")
                         ui.button(
                             "選択を全解除",
                             on_click=lambda: _apply_preset_selection(()),
@@ -2322,7 +2418,7 @@ def create_web_app(leaderboard_path: str | Path = DEFAULT_LEADERBOARD_PATH) -> N
                 with ui.row().classes("w-full gap-4 items-end mt-1"):
                     r_custom_targets = ui.input(
                         label="追加・カスタムモデル指定（任意：OpenRouterスラッグ / Ollama / 任意ID・カンマ区切り）",
-                        placeholder="例: openai/gpt-6.1-terra, openrouter:anthropic/claude-sonnet-5-5, ollama:qwen2.5:7b",
+                        placeholder="例: openai/gpt-6.1-terra, openrouter:anthropic/claude-sonnet-5.5, ollama:qwen2.5:7b",
                         on_change=lambda _: _refresh_selected_summary(),
                     ).classes("flex-1 min-w-72").props("outlined dense clearable")
                     r_baseurl = ui.input(

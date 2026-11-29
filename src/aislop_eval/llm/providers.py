@@ -27,6 +27,11 @@ ALL_PROVIDERS: tuple[ProviderName, ...] = (
     "openrouter",
     "ollama",
 )
+DIRECT_CLOUD_PROVIDERS: tuple[CloudProviderName, ...] = (
+    "gemini",
+    "openai",
+    "anthropic",
+)
 CLOUD_PROVIDERS: tuple[CloudProviderName, ...] = (
     "gemini",
     "openai",
@@ -108,7 +113,9 @@ class ModelPreset:
         return f"{self.provider}:{self.model_id}"
 
 
-MODEL_CATALOG: dict[ProviderName, tuple[ModelPreset, ...]] = {
+_ANTHROPIC_VERSION_HYPHEN_RE = re.compile(r"-(\d+)-(\d+)$")
+
+_DIRECT_MODEL_CATALOG: dict[CloudProviderName, tuple[ModelPreset, ...]] = {
     "gemini": (
         ModelPreset(
             provider="gemini",
@@ -220,90 +227,111 @@ MODEL_CATALOG: dict[ProviderName, tuple[ModelPreset, ...]] = {
             reasoning_efforts=("low", "medium", "high"),
         ),
     ),
-    "openrouter": (
-        ModelPreset(
-            provider="openrouter",
-            model_id="openai/gpt-6.2-sol",
-            display_name="GPT-6.2 Sol",
-            description="OpenRouter経由・OpenAI主力（既定）",
-            reasoning_efforts=("low", "medium", "high", "xhigh"),
-        ),
-        ModelPreset(
-            provider="openrouter",
-            model_id="openai/gpt-6.1-terra",
-            display_name="GPT-6.1 Terra",
-            description="OpenRouter経由・OpenAI高速バランス型",
-            reasoning_efforts=("low", "medium", "high"),
-        ),
-        ModelPreset(
-            provider="openrouter",
-            model_id="anthropic/claude-sonnet-5.5",
-            display_name="Claude Sonnet 5.5",
-            description="OpenRouter経由・Anthropic主力",
-            reasoning_efforts=("low", "medium", "high", "max"),
-        ),
-        ModelPreset(
-            provider="openrouter",
-            model_id="anthropic/claude-haiku-5.5",
-            display_name="Claude Haiku 5.5",
-            description="OpenRouter経由・Anthropic最速低コスト",
-            reasoning_efforts=("low", "medium", "high"),
-        ),
-        ModelPreset(
-            provider="openrouter",
-            model_id="google/gemini-4-neon",
-            display_name="Gemini 4 Neon",
-            description="OpenRouter経由・Googleフロンティア",
-            reasoning_efforts=("minimal", "low", "medium", "high", "xhigh"),
-        ),
-        ModelPreset(
-            provider="openrouter",
-            model_id="google/gemini-4-hydrogen",
-            display_name="Gemini 4 Hydrogen",
-            description="OpenRouter経由・Google高速フロンティア",
-            reasoning_efforts=("minimal", "low", "medium", "high", "xhigh"),
-        ),
-        ModelPreset(
-            provider="openrouter",
-            model_id="google/gemini-3.8-flash",
-            display_name="Gemini 3.8 Flash",
-            description="OpenRouter経由・Google軽量バランス型",
-            reasoning_efforts=("low", "medium", "high"),
-        ),
-        ModelPreset(
-            provider="openrouter",
-            model_id="qwen/qwen4-max",
-            display_name="Qwen4 Max",
-            description="OpenRouter経由・Alibaba最上位",
-            reasoning_efforts=("low", "medium", "high"),
-        ),
-        ModelPreset(
-            provider="openrouter",
-            model_id="deepseek/deepseek-v4-pro",
-            display_name="DeepSeek V4 Pro",
-            description="OpenRouter経由・高コスパ推論主力",
-            reasoning_efforts=("low", "medium", "high"),
-        ),
-        ModelPreset(
-            provider="openrouter",
-            model_id="x-ai/grok-4.7",
-            display_name="Grok 4.7",
-            description="OpenRouter経由・xAIフラッグシップ",
-            reasoning_efforts=("low", "medium", "high"),
-        ),
-        ModelPreset(
-            provider="openrouter",
-            model_id="meta-llama/llama-4-maverick",
-            display_name="Llama 4 Maverick",
-            description="OpenRouter経由・オープンウェイト基準線",
-        ),
-        ModelPreset(
-            provider="openrouter",
-            model_id="mistralai/mistral-small-2603",
-            display_name="Mistral Small 2603",
-            description="OpenRouter経由・Mistral軽量モデル",
-            reasoning_efforts=("low", "medium", "high"),
-        ),
+}
+
+_OPENROUTER_EXTRA_PRESETS: tuple[ModelPreset, ...] = (
+    ModelPreset(
+        provider="openrouter",
+        model_id="qwen/qwen4-max",
+        display_name="Qwen4 Max",
+        description="OpenRouter経由・Alibaba最上位",
+        reasoning_efforts=("low", "medium", "high"),
+    ),
+    ModelPreset(
+        provider="openrouter",
+        model_id="deepseek/deepseek-v4-pro",
+        display_name="DeepSeek V4 Pro",
+        description="OpenRouter経由・高コスパ推論主力",
+        reasoning_efforts=("low", "medium", "high"),
+    ),
+    ModelPreset(
+        provider="openrouter",
+        model_id="x-ai/grok-4.7",
+        display_name="Grok 4.7",
+        description="OpenRouter経由・xAIフラッグシップ",
+        reasoning_efforts=("low", "medium", "high"),
+    ),
+    ModelPreset(
+        provider="openrouter",
+        model_id="meta-llama/llama-4-maverick",
+        display_name="Llama 4 Maverick",
+        description="OpenRouter経由・オープンウェイト基準線",
+    ),
+    ModelPreset(
+        provider="openrouter",
+        model_id="mistralai/mistral-small-2603",
+        display_name="Mistral Small 2603",
+        description="OpenRouter経由・Mistral軽量モデル",
+        reasoning_efforts=("low", "medium", "high"),
+    ),
+)
+
+DEFAULT_MODELS: dict[ProviderName, str] = {
+    "gemini": "gemini-3.8-flash",
+    "openai": "gpt-6.2-sol",
+    "anthropic": "claude-sonnet-5-5",
+    "openrouter": "openai/gpt-6.2-sol",
+    "ollama": "qwen2.5:7b",
+}
+
+
+def to_openrouter_model_id(provider: ProviderName, model_id: str) -> str:
+    """Convert a direct-provider model ID into its canonical OpenRouter ``vendor/model`` slug."""
+    cleaned = model_id.strip()
+    if provider == "openrouter":
+        return cleaned
+    if provider == "gemini":
+        return cleaned if "/" in cleaned else f"google/{cleaned}"
+    if provider == "openai":
+        return cleaned if "/" in cleaned else f"openai/{cleaned}"
+    if provider == "anthropic":
+        if "/" in cleaned:
+            vendor, slug = cleaned.split("/", 1)
+            return f"{vendor}/{_ANTHROPIC_VERSION_HYPHEN_RE.sub(r'-\1.\2', slug)}"
+        return f"anthropic/{_ANTHROPIC_VERSION_HYPHEN_RE.sub(r'-\1.\2', cleaned)}"
+    raise ValueError(f"プロバイダ '{provider}' は OpenRouter モデルIDへ変換できません。")
+
+
+def _format_openrouter_mirrored_description(desc: str, *, is_default: bool) -> str:
+    cleaned = desc.replace("・既定", "").replace("（既定）", "")
+    suffix = "（既定）" if is_default else ""
+    return f"OpenRouter経由・{cleaned}{suffix}"
+
+
+def _build_openrouter_mirrored_presets(provider: CloudProviderName) -> tuple[ModelPreset, ...]:
+    items: list[ModelPreset] = []
+    for preset in _DIRECT_MODEL_CATALOG[provider]:
+        or_id = to_openrouter_model_id(provider, preset.model_id)
+        items.append(
+            ModelPreset(
+                provider="openrouter",
+                model_id=or_id,
+                display_name=preset.display_name,
+                description=_format_openrouter_mirrored_description(
+                    preset.description,
+                    is_default=(or_id == DEFAULT_MODELS["openrouter"]),
+                ),
+                reasoning_efforts=preset.reasoning_efforts,
+            )
+        )
+    return tuple(items)
+
+
+_OPENROUTER_GROUPED_PRESETS: tuple[tuple[str, str, tuple[ModelPreset, ...]], ...] = (
+    ("gemini", PROVIDER_LABELS["gemini"], _build_openrouter_mirrored_presets("gemini")),
+    ("openai", PROVIDER_LABELS["openai"], _build_openrouter_mirrored_presets("openai")),
+    ("anthropic", PROVIDER_LABELS["anthropic"], _build_openrouter_mirrored_presets("anthropic")),
+    ("other", "その他 (Qwen / DeepSeek / xAI / Meta / Mistral)", _OPENROUTER_EXTRA_PRESETS),
+)
+
+MODEL_CATALOG: dict[ProviderName, tuple[ModelPreset, ...]] = {
+    "gemini": _DIRECT_MODEL_CATALOG["gemini"],
+    "openai": _DIRECT_MODEL_CATALOG["openai"],
+    "anthropic": _DIRECT_MODEL_CATALOG["anthropic"],
+    "openrouter": tuple(
+        preset
+        for _, _, group_presets in _OPENROUTER_GROUPED_PRESETS
+        for preset in group_presets
     ),
     "ollama": (
         ModelPreset(
@@ -319,14 +347,6 @@ MODEL_CATALOG: dict[ProviderName, tuple[ModelPreset, ...]] = {
             description="自然な文章生成向けローカルモデル",
         ),
     ),
-}
-
-DEFAULT_MODELS: dict[ProviderName, str] = {
-    "gemini": "gemini-3.8-flash",
-    "openai": "gpt-6.2-sol",
-    "anthropic": "claude-sonnet-5-5",
-    "openrouter": "openai/gpt-6.2-sol",
-    "ollama": "qwen2.5:7b",
 }
 
 
@@ -362,6 +382,30 @@ def get_provider_model_options(provider: ProviderName) -> dict[str, str]:
         preset.model_id: f"{preset.display_name} ({preset.model_id}) — {preset.description}"
         for preset in MODEL_CATALOG.get(provider, ())
     }
+
+
+def get_openrouter_grouped_presets() -> tuple[tuple[str, str, tuple[ModelPreset, ...]], ...]:
+    """Return OpenRouter presets grouped by vendor (Google, OpenAI, Anthropic, Other)."""
+    return _OPENROUTER_GROUPED_PRESETS
+
+
+def to_openrouter_spec(spec: str) -> str | None:
+    """Convert a target spec (e.g. ``anthropic:claude-opus-5-5``) to its OpenRouter spec.
+
+    Returns ``None`` for non-cloud providers (e.g. ``ollama``) or invalid specs.
+    """
+    try:
+        cfg = ModelEndpointConfig.from_target_spec(spec)
+    except ValueError:
+        return None
+    if cfg.provider not in CLOUD_PROVIDERS:
+        return None
+    base_model = cfg.model or DEFAULT_MODELS[cfg.provider]
+    or_model = to_openrouter_model_id(cfg.provider, base_model)
+    out = f"openrouter:{or_model}"
+    if cfg.label:
+        out = f"{out}={cfg.label}"
+    return out
 
 
 def _is_openrouter_url(url: str | None) -> bool:
