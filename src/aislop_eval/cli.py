@@ -37,6 +37,12 @@ from aislop_eval.benchmark.runner import (
     BenchmarkProgress,
     run_generation_benchmark,
 )
+from aislop_eval.benchmark.suite import (
+    SUITE_CATALOG,
+    list_suites_metadata,
+    render_suite_markdown,
+    run_benchmark_suite,
+)
 from aislop_eval.core.diversity import evaluate_homogenization
 from aislop_eval.core.evaluator import evaluate_document
 from aislop_eval.core.models import CorpusReport, DocumentReport, EvalTask, Genre, Language
@@ -59,7 +65,7 @@ from aislop_eval.reporting.terminal import (
     render_terminal_report,
 )
 
-SUBCOMMANDS = ("check", "run", "compare", "leaderboard", "datasets", "sheet", "web")
+SUBCOMMANDS = ("check", "run", "suite", "compare", "leaderboard", "datasets", "sheet", "web")
 
 
 def _configure_utf8_stdio() -> None:
@@ -244,9 +250,9 @@ def _add_context_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--genre",
-        choices=["general", "tech", "business_email", "casual", "essay"],
+        choices=["general", "business", "business_email", "tech", "casual", "essay"],
         default="general",
-        help="想定ジャンル（箇条書き許容度や敬語チェックの基準を調整）",
+        help="想定ジャンル（ビジネス文書・業務メール・技術文書等で箇条書き・リズム・言葉遣い基準を調整）",
     )
     parser.add_argument(
         "--audience",
@@ -258,7 +264,7 @@ def _add_context_args(parser: argparse.ArgumentParser) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="aislop-eval",
-        description="日本語ネイティブにとっての『読みやすさ（L1〜L4＋条件付きP1）』を生成・評価・比較・可視化する基盤",
+        description="日本語ビジネス文書・技術文書の『読みやすさ（コア4軸 L1〜L4）』を生成・評価・比較・可視化する基盤",
     )
     sub = parser.add_subparsers(dest="command")
 
@@ -343,6 +349,47 @@ def build_parser() -> argparse.ArgumentParser:
     _add_context_args(p_run)
     _add_judge_and_output_args(p_run)
 
+    # 2b. suite (curated multi-stage capability benchmark)
+    p_suite = sub.add_parser(
+        "suite",
+        help="生成＋推敲・意味保持＋弁別力診断を統合した OpenRouter 能力比較スイートを実行する",
+    )
+    p_suite.add_argument(
+        "name",
+        nargs="?",
+        default=None,
+        help=f"スイート名 ({', '.join(SUITE_CATALOG.keys())})。省略または --list で一覧表示",
+    )
+    p_suite.add_argument("--list", action="store_true", help="利用可能なベンチマークスイート一覧を表示")
+    p_suite.add_argument(
+        "-m",
+        "--target",
+        action="append",
+        default=None,
+        help="対象モデルを上書き指定（複数指定可。未指定時はスイート既定モデル群を使用）",
+    )
+    p_suite.add_argument("--gen-dataset", default=None, help="生成フェーズのデータセットを上書き指定")
+    p_suite.add_argument("--rev-dataset", default=None, help="推敲フェーズのデータセットを上書き指定")
+    p_suite.add_argument(
+        "--with-judge",
+        action="store_true",
+        help="最小限の意味的欠陥チェック用 LLM Judge を追加有効化する（既定はオフ＝モデル非依存ローカル単独評価）",
+    )
+    p_suite.add_argument(
+        "--judge-spec",
+        default=None,
+        help="LLM Judge モデルを明示指定（例: openrouter:qwen/qwen3.8-flash。指定時は自動で Judge 有効化）",
+    )
+    p_suite.add_argument("--no-judge", action="store_true", help="LLM Judge を明示的に無効化（既定）")
+    p_suite.add_argument("--max-tokens", type=int, default=16384, help="生成・Judge の最大トークン上限（既定: 16384、0 で未指定）")
+    p_suite.add_argument("--resume", action="store_true", help="出力ディレクトリに保存済みの JSONL 出力を再利用して再開する")
+    p_suite.add_argument("-n", "--trials", type=int, default=1, help="1課題あたりの反復生成回数（既定: 1）")
+    p_suite.add_argument("-j", "--max-workers", type=int, default=None, help="並列実行数（未指定時はスイート推奨値）")
+    p_suite.add_argument("-o", "--output-dir", default=None, help="レポート・生出力・ブラインドシートの保存先ディレクトリ")
+    p_suite.add_argument("--no-leaderboard", action="store_true", help="リーダーボードへの自動記録を無効化")
+    p_suite.add_argument("--leaderboard-file", default=str(DEFAULT_LEADERBOARD_PATH), help="リーダーボード保存先JSON")
+    p_suite.add_argument("--format", choices=["markdown", "json"], default="markdown", help="標準出力形式（既定: markdown）")
+
     # 3. compare
     p_cmp = sub.add_parser("compare", help="2つのテキストを読みやすさ軸で横並び比較する（--revision で意味保持ゲートも実行）")
     p_cmp.add_argument("file_a", help="比較元ファイル A（推敲比較時は原文）")
@@ -361,7 +408,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_lb.add_argument("--dataset", default="all", help="データセット名で絞り込み（既定: all）")
     p_lb.add_argument(
         "--sort-by",
-        choices=["mean", "gate", "L1", "L2", "L3", "L4", "P1", "U4", "U1", "U2", "U3", "J1", "J2", "J3"],
+        choices=["mean", "L1", "L2", "L3", "L4", "U4"],
         default="mean",
         help="並び替え基準列（既定: mean）",
     )
@@ -371,7 +418,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # 5. datasets
     p_ds = sub.add_parser("datasets", help="組み込みの評価データセット一覧・課題内容を表示する")
-    p_ds.add_argument("name", nargs="?", default=None, help="詳細を表示するデータセット名（例: ja-core-24）")
+    p_ds.add_argument("name", nargs="?", default=None, help="詳細を表示するデータセット名（例: ja-biz-24, ja-tech-24）")
 
     # 6. sheet
     p_sheet = sub.add_parser("sheet", help="人間評価用のブラインド（匿名・ランダム順）採点シートを生成する")
@@ -530,7 +577,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                 )
             if not tasks:
                 raise ValueError(
-                    "評価課題が指定されていません。--dataset ja-core-24（または ja-quick-6 / en-core-12）や -p '...' を指定してください。"
+                    "評価課題が指定されていません。--dataset ja-biz-24（または ja-biz-quick-6 / ja-biz-revision-12 / ja-tech-24）や -p '...' を指定してください。"
                 )
 
             target_cfgs = [
@@ -609,6 +656,51 @@ def run_cli(argv: list[str] | None = None) -> int:
                     max_workers=args.max_workers,
                 )
             _write_or_print(corpus, args.format, args.output)
+            return 0
+
+        if args.command == "suite":
+            from rich import box
+            from rich.table import Table
+
+            if args.list or not args.name:
+                tbl = Table(title="組み込み能力測定ベンチマークスイート一覧", box=box.ROUNDED)
+                tbl.add_column("スイート名", style="bold cyan")
+                tbl.add_column("対象モデル数", justify="right")
+                tbl.add_column("生成 / 推敲", justify="center")
+                tbl.add_column("任意Judge候補 (既定OFF)")
+                tbl.add_column("設計意図")
+                for sid, info in list_suites_metadata().items():
+                    tbl.add_row(
+                        sid,
+                        str(len(info["targets"])),
+                        f"{info['generation_dataset']} + {info['revision_dataset']}",
+                        str(info["default_judge_spec"]),
+                        str(info["description"]),
+                    )
+                Console().print(tbl)
+                return 0
+
+            err_con = Console(stderr=True)
+            suite_rep = run_benchmark_suite(
+                args.name,
+                targets_override=args.target,
+                generation_dataset_override=args.gen_dataset,
+                revision_dataset_override=args.rev_dataset,
+                judge_spec=None if args.no_judge else args.judge_spec,
+                use_default_judge=(args.with_judge and not args.no_judge),
+                max_tokens=None if args.max_tokens == 0 else args.max_tokens,
+                resume=args.resume,
+                trials=args.trials,
+                max_workers=args.max_workers,
+                output_dir=args.output_dir,
+                record_leaderboard=not args.no_leaderboard,
+                leaderboard_path=args.leaderboard_file,
+                progress_callback=lambda msg: err_con.print(f"[dim]{msg}[/dim]"),
+            )
+            if args.format == "json":
+                print(json.dumps(suite_rep.to_summary_dict(), ensure_ascii=False, indent=2))
+            else:
+                print(render_suite_markdown(suite_rep))
             return 0
 
         if args.command == "compare":

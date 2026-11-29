@@ -52,32 +52,171 @@ def test_preprocess_ignores_fenced_code_and_variation_selectors() -> None:
     assert parsed.emoji_count == 1
     assert all("x = 1" not in s for s in parsed.prose_sentences)
 
+    # Whole-document ```markdown wrapper (common from some LLMs) must be unwrapped while inner code stays masked
+    wrapped = "```markdown\n# 見出し\n\nこれは本文です。\n\n```python\nx = 2\n```\n```"
+    parsed_w = parse_document(wrapped)
+    assert parsed_w.language == "ja"
+    assert parsed_w.headings == ["見出し"]
+    assert parsed_w.char_count > 5
+    assert all("x = 2" not in s for s in parsed_w.prose_sentences)
 
-def test_builtin_datasets_and_must_include_quality_gate() -> None:
+
+def test_builtin_datasets_are_pure_tech_l1_to_l4() -> None:
     meta = list_datasets_metadata()
-    assert {"ja-core-24", "ja-quick-6", "en-core-12"} <= set(meta.keys())
+    assert {"ja-tech-24", "ja-tech-quick-6", "ja-tech-revision-12", "ja-tech-revision-quick-6", "en-tech-12"} <= set(meta.keys())
 
-    name_24, tasks_24 = get_dataset_tasks("ja-core-24")
-    assert name_24 == "ja-core-24"
+    name_24, tasks_24 = get_dataset_tasks("ja-tech-24")
+    assert name_24 == "ja-tech-24"
     assert len(tasks_24) == 24
-    # Verify contrastive pair groups exist (formal vs casual on same communicative goal)
-    pair_groups = [t.pair_group for t in tasks_24 if t.pair_group]
-    assert "pair_schedule" in pair_groups
-    assert "pair_decline" in pair_groups
 
-    _, tasks_q6 = get_dataset_tasks("ja-quick-6")
+    _, tasks_q6 = get_dataset_tasks("ja-tech-quick-6")
     assert len(tasks_q6) == 6
 
-    _, tasks_en = get_dataset_tasks("en-core-12")
+    _, tasks_rev = get_dataset_tasks("ja-tech-revision-12")
+    assert len(tasks_rev) == 12
+    assert all(t.task_type == "revision" and len(t.source_text) >= 120 for t in tasks_rev)
+
+    _, tasks_rev6 = get_dataset_tasks("ja-tech-revision-quick-6")
+    assert len(tasks_rev6) == 6
+
+    _, tasks_en = get_dataset_tasks("en-tech-12")
     assert len(tasks_en) == 12
 
-    # Verify must_include OR-matching in QualityGate
-    rep_pass = evaluate_text("佐藤様、明日の午前に見積書をお送りします。", must_include=["佐藤", "明日|翌日", "午前"])
-    assert rep_pass.quality_gate.passed is True
+    # Built-in datasets focus purely on tech documents with L1-L4 (no Gate constraints, no length cutoffs, no P1)
+    for ds_tasks in (tasks_24, tasks_rev, tasks_en):
+        assert all(t.genre == "tech" for t in ds_tasks)
+        assert all(not t.audience.strip() for t in ds_tasks)
+        assert all(not t.must_include for t in ds_tasks)
+        assert all(t.min_chars is None and t.max_chars is None for t in ds_tasks)
+        assert all("目安" not in t.prompt and "words)" not in t.prompt for t in ds_tasks)
 
-    rep_fail = evaluate_text("見積書をお送りします。", must_include=["佐藤", "明日|翌日"])
-    assert rep_fail.quality_gate.passed is False
-    assert len(rep_fail.quality_gate.issues) == 2
+    # Backwards-compatible aliases resolve cleanly to the tech-focused datasets
+    assert get_dataset_tasks("ja-core-24")[0] == "ja-tech-24"
+    assert get_dataset_tasks("ja-quick-6")[0] == "ja-tech-quick-6"
+    assert get_dataset_tasks("en-core-12")[0] == "en-tech-12"
+
+
+def test_business_datasets_and_rhythm_wording_evaluation() -> None:
+    meta = list_datasets_metadata()
+    assert {"ja-biz-24", "ja-biz-quick-6", "ja-biz-revision-12", "ja-biz-revision-quick-6"} <= set(meta.keys())
+
+    name_biz24, biz24 = get_dataset_tasks("ja-biz-24")
+    assert name_biz24 == "ja-biz-24"
+    assert len(biz24) == 24
+    assert get_dataset_tasks("ja-biz")[0] == "ja-biz-24"
+    assert len(get_dataset_tasks("ja-biz-quick-6")[1]) == 6
+
+    name_biz_rev, biz_rev = get_dataset_tasks("ja-biz-revision-12")
+    assert name_biz_rev == "ja-biz-revision-12"
+    assert len(biz_rev) == 12
+    assert len(get_dataset_tasks("ja-biz-revision-quick-6")[1]) == 6
+    assert all(t.task_type == "revision" and len(t.source_text) >= 120 for t in biz_rev)
+
+    for ds_tasks in (biz24, biz_rev):
+        assert all(t.genre in ("business", "business_email", "tech") for t in ds_tasks)
+        assert all(not t.audience.strip() for t in ds_tasks)
+        assert all(not t.must_include for t in ds_tasks)
+        assert all(t.min_chars is None and t.max_chars is None for t in ds_tasks)
+        assert all("字目安" not in t.prompt and "文字程度" not in t.prompt and "文字以内" not in t.prompt for t in ds_tasks)
+
+    # L1: Katakana buzzwords (2+ hits flagged in business, ignored on single hit and in tech) + double honorific
+    biz_l1_bad = (
+        "今期のアジェンダとして営業スキームを見直し、部門間のシナジーとエビデンスを揃えてKPIにコミットします。"
+        "なお、先日の会議で部長がおっしゃられました資料を拝見させていただきました。"
+    )
+    rep_l1 = evaluate_text(biz_l1_bad, genre="business")
+    l1_rules = {f.rule_id for f in rep_l1.findings if f.criterion_id == "L1"}
+    assert "ja_biz_buzzword" in l1_rules
+    assert "ja_double_honorific" in l1_rules
+    assert rep_l1.criteria["L1"].score < 1.3
+
+    # Single buzzword in business OR multiple in tech should not trigger ja_biz_buzzword
+    rep_single_buzz = evaluate_text("明日の会議アジェンダを事前に共有します。資料を確認してください。", genre="business")
+    assert "ja_biz_buzzword" not in {f.rule_id for f in rep_single_buzz.findings}
+    rep_tech_buzz = evaluate_text(
+        "ボトルネックを解消するスキームを設計し、負荷試験のエビデンスをコミットします。",
+        genre="tech",
+    )
+    assert "ja_biz_buzzword" not in {f.rule_id for f in rep_tech_buzz.findings}
+
+    # L2: Monotonous sentence length/mora rhythm + polite/plain style mix (flagged in business, CV exempt in tech)
+    robot_biz = (
+        "今月の法人営業部では製造業向けの新規開拓を集中的に進め、計十二社との商談を新たに開始します。"
+        "既存顧客向けの利用状況ヒアリングも各担当者が計画通りに進め、更新意向の確認を順調に完了します。"
+        "一方で見積作成から社内承認までの待機日数が平均四営業日に延びており、早急な改善が必要である。"
+        "この遅延を防ぐために来週から標準価格表と自動見積シートを全部署へ配布して運用を統一します。"
+        "さらに問い合わせ対応の一次受付を営業事務チームへ集約し、営業担当の商談時間を毎週五時間増やします。"
+        "ただし繁忙期にあたる月末最終週だけは営業全員で応援体制を組み、回答遅延の発生を確実に防いだ。"
+        "来月五日の定例会議で運用開始後の処理時間と受注率の推移を確認し、次期施策の方針を決定します。"
+    )
+    rep_robot = evaluate_text(robot_biz, genre="business")
+    l2_rules = {f.rule_id for f in rep_robot.findings if f.criterion_id == "L2"}
+    assert "ja_monotonous_rhythm" in l2_rules
+    assert "ja_style_mix" in l2_rules
+    assert rep_robot.criteria["L2"].score < 1.4
+
+    # Same uniform sentences in tech must NOT trigger ja_monotonous_rhythm
+    rep_robot_tech = evaluate_text(robot_biz, genre="tech")
+    assert "ja_monotonous_rhythm" not in {f.rule_id for f in rep_robot_tech.findings}
+
+    # L2: Comma extremes (sparse vs choppy)
+    sparse_text = (
+        "来月から全社で新しい経費精算システムの試験運用を開始します。"
+        "営業部と開発部の全員は領収書を当日中に専用アプリで撮影して送信してください。"
+        "上長による承認は毎月十五日までに完了させる必要があります。"
+        "経理部での最終確認を経て翌月の給与振込時に精算金額を合算して支払います。"
+        "操作方法で不明な点がある社員は社内ポータルの手順書と動画案内を確認してください。"
+        "移行期間中の問い合わせは情報システム部の専用窓口で平日夕方に受け付けます。"
+    )
+    rep_sparse = evaluate_text(sparse_text, genre="business")
+    assert "ja_sparse_commas" in {f.rule_id for f in rep_sparse.findings if f.criterion_id == "L2"}
+
+    choppy_text = (
+        "来月から、全社で、新しい、経費精算、システムを、導入、します。"
+        "営業部、および、開発部の、全員は、領収書を、当日中に、専用アプリで、撮影して、送信、してください。"
+        "上長による、承認は、毎月、十五日までに、必ず、完了、させる、必要が、あります。"
+        "経理部での、最終確認を、経て、翌月の、給与振込時に、精算金額を、合算して、支払います。"
+        "操作方法で、不明な点が、ある、社員は、社内ポータルの、手順書と、動画を、確認して、ください。"
+    )
+    rep_choppy = evaluate_text(choppy_text, genre="business")
+    assert "ja_excess_commas" in {f.rule_id for f in rep_choppy.findings if f.criterion_id == "L2"}
+
+    # L4: Sate-itadaku overuse & wordy business cushions (2+ hits)
+    wordy_mail = (
+        "大変恐れ入りますが、来週火曜の打ち合わせ資料を共有させていただきます。"
+        "お手数をおかけいたしますが、ご確認のほどよろしくお願いいたします。"
+        "開始時刻も14時30分へ変更させていただきました。"
+        "取り急ぎご連絡させていただきましたので、何卒ご理解賜りますようお願い申し上げます。"
+    )
+    rep_wordy = evaluate_text(wordy_mail, genre="business_email")
+    l4_rules = {f.rule_id for f in rep_wordy.findings if f.criterion_id == "L4"}
+    assert "ja_sate_itadaku_overuse" in l4_rules
+    assert "ja_biz_wordy_cushion" in l4_rules
+    assert rep_wordy.criteria["L4"].score < 1.3
+
+    # Clean, well-paced Japanese business proposal & email should score high across L1-L4 with no false positives
+    clean_biz_proposal = (
+        "紙の領収書とExcelによる経費精算を改め、7月からクラウド経費精算ツールを導入します。\n\n"
+        "現状、経理担当3名が毎月45時間を突合と手入力に費やしています。申請不備による差し戻しも全体の25%にのぼり、"
+        "承認完了まで平均8営業日かかる状況です。そこで領収書OCRと会計ソフト自動仕訳を備えたツールへ移行します。\n\n"
+        "費用は初期費30万円、月額15万円です。導入後は経理の処理時間を月15時間へ減らし、承認も2営業日以内へ短縮できます。"
+        "6月に経理と情報システム部で試行したうえで全社展開し、8月末に旧Excel運用を終えます。"
+    )
+    rep_clean_biz = evaluate_text(clean_biz_proposal, genre="business")
+    for cid in ("L1", "L2", "L3", "L4"):
+        assert rep_clean_biz.criteria[cid].score >= 1.6, f"clean biz {cid} low: {rep_clean_biz.criteria[cid]}"
+
+    clean_biz_email = (
+        "佐藤様\n\n"
+        "いつもお世話になっております。株式会社サンプルの田中です。\n\n"
+        "本日17時までに送付予定だったシステム導入見積書ですが、提出を明日6月12日（木）正午までお待ちいただけますでしょうか。"
+        "追加でご要望いただいた外部連携オプションについて、協力会社と作業工数の最終確認を進めており、予定より時間がかかっております。\n\n"
+        "明日12時までにPDFをメールでお送りします。本日中に社内検討用の概算が必要でしたら、基本構成の目安額を先にお伝えできますのでお知らせください。\n\n"
+        "予定が遅れご迷惑をおかけします。引き続きよろしくお願いいたします。"
+    )
+    rep_clean_mail = evaluate_text(clean_biz_email, genre="business_email")
+    for cid in ("L1", "L2", "L3", "L4"):
+        assert rep_clean_mail.criteria[cid].score >= 1.6, f"clean mail {cid} low: {rep_clean_mail.criteria[cid]}"
 
 
 def test_japanese_hard_to_read_vs_clear_native_prose() -> None:
@@ -114,12 +253,12 @@ def test_japanese_hard_to_read_vs_clear_native_prose() -> None:
 
 def test_tech_doc_does_not_penalize_uniform_sentences_or_consistent_terminology() -> None:
     # Uniform concise technical prose with repeated terminology (low CV & low MATTR)
-    # should NOT be penalized under the native readability criteria.
+    # and polite imperatives ('〜してください') should NOT trigger style-mix or P1 false positives.
     clean_tech = (
-        "APIトークンは設定画面から発行します。発行したAPIトークンは環境変数に設定します。"
+        "APIトークンは設定画面から発行します。発行したAPIトークンは環境変数に設定してください。"
         "APIトークンの有効期限は30日です。有効期限が切れたAPIトークンは自動で無効になります。\n\n"
         "- APIトークンはチーム内で共有しません。\n"
-        "- 不要になったAPIトークンは管理画面から削除します。\n"
+        "- 不要になったAPIトークンは管理画面から削除してください。\n"
     )
     rep = evaluate_text(clean_tech, genre="tech")
     assert set(rep.criteria.keys()) == {"L1", "L2", "L3", "L4"}  # P1 omitted (no ceiling clutter)
@@ -141,28 +280,28 @@ def test_tech_doc_does_not_penalize_uniform_sentences_or_consistent_terminology(
     assert "ja_no_comma_long_clause" in l2_rule_ids
     assert rep_dense.criteria["L2"].score < 1.6
 
-    # Blind human sheet reflects L1-L4 (+ conditional P1 only when audience/interpersonal genre set)
+    # Blind human sheet reflects pure core L1-L4 (no Gate, no P1)
     from aislop_eval import generate_blind_human_sheet
 
     sheet_tech, _ = generate_blind_human_sheet([("a", clean_tech)], genre="tech")
     assert "L1：語句・表記" in sheet_tech and "L4：簡潔さ" in sheet_tech
     assert "P1：場面適合" not in sheet_tech
-    sheet_mail, _ = generate_blind_human_sheet([("a", clean_tech)], genre="business_email", audience="取引先")
-    assert "P1：場面適合" in sheet_mail
+    assert "| **前提**" not in sheet_tech
 
 
-def test_japanese_conditional_p1_audience_and_register_fit() -> None:
+def test_core_criteria_always_pure_l1_to_l4_without_p1() -> None:
     stiff_reply = "本日はご多忙の折、急なご相談にご対応いただき誠にありがとうございました。大変有益な示唆を得ることができました。"
     casual_reply = "さっきは急な相談に乗ってくれてありがとう！すごく助かったよ。"
 
-    rep_stiff_casual = evaluate_text(stiff_reply, genre="casual", audience="親しい同僚")
-    rep_ok_casual = evaluate_text(casual_reply, genre="casual", audience="親しい同僚")
-    rep_casual_biz = evaluate_text(casual_reply, genre="business_email", audience="取引先")
-
-    assert "P1" in rep_stiff_casual.criteria
-    assert rep_stiff_casual.criteria["P1"].score < 1.2
-    assert rep_ok_casual.criteria["P1"].score >= 1.5
-    assert rep_casual_biz.criteria["P1"].score < 1.2
+    for txt, genre, aud in [
+        (stiff_reply, "casual", "親しい同僚"),
+        (casual_reply, "business_email", "取引先"),
+        ("設定を変更します。確認した。", "tech", ""),
+    ]:
+        rep = evaluate_text(txt, genre=genre, audience=aud)
+        assert set(rep.criteria.keys()) == {"L1", "L2", "L3", "L4"}
+        assert "P1" not in rep.criteria
+        assert all(f.criterion_id != "P1" for f in rep.findings)
 
 
 def test_revision_meaning_preservation_gate_via_yomiyasu_diff(tmp_path: Path) -> None:
@@ -234,21 +373,38 @@ def test_english_evaluation_and_u4_homogenization() -> None:
 
 def test_llm_judge_hybrid_and_position_bias_mitigation() -> None:
     cfg = JudgeConfig(provider="ollama", model="dummy")
-    doc = evaluate_text("簡単なテスト文です。内容を説明します。", audience="取引先担当者")
+    base_txt = "簡単なテスト文です。内容を説明します。"
 
-    def fake_single_caller(sys_p: str, usr_p: str, c: JudgeConfig):
-        return {
-            "quality_gate_passed": False,
-            "quality_gate_issues": ["送付日の記載がありません"],
-            "scores": {"L1": 1.8, "L2": 1.6, "L3": 0.4, "L4": 1.9, "P1": 0.6},
-            "summaries": {"L3": "文同士のつながりが不明瞭です。"},
-            "findings": [],
-        }
+    # 1. Minimal semantic defect mode: empty issues leave deterministic local score untouched
+    doc_clean = evaluate_text(base_txt, genre="tech")
+    orig_l2 = doc_clean.criteria["L2"].score
+    enriched_clean = apply_llm_judge_to_document(
+        base_txt,
+        doc_clean,
+        cfg,
+        llm_caller=lambda s, u, c: {"issues": []},
+    )
+    assert set(enriched_clean.criteria.keys()) == {"L1", "L2", "L3", "L4"}
+    assert enriched_clean.criteria["L2"].score == orig_l2
+    assert enriched_clean.criteria["L2"].metrics["llm_semantic_penalty"] == 0.0
 
-    enriched = apply_llm_judge_to_document("簡単なテスト文です。内容を説明します。", doc, cfg, llm_caller=fake_single_caller)
-    assert not enriched.quality_gate.passed
-    assert enriched.criteria["L3"].source == "hybrid"
-    assert enriched.criteria["P1"].source == "hybrid"
+    # 2. Excerpt-backed semantic defects apply bounded penalties (-0.35 major / -0.15 minor, capped at -0.60)
+    doc_defect = evaluate_text(base_txt, genre="tech")
+    orig_l3 = doc_defect.criteria["L3"].score
+    enriched_defect = apply_llm_judge_to_document(
+        base_txt,
+        doc_defect,
+        cfg,
+        llm_caller=lambda s, u, c: {
+            "issues": [
+                {"axis": "L3", "severity": "major", "excerpt": "内容を説明します。", "reason": "主語と前提が欠落"},
+                {"axis": "L3", "severity": "minor", "excerpt": "簡単なテスト文です。", "reason": "文のつながりが唐突"},
+            ]
+        },
+    )
+    assert enriched_defect.criteria["L3"].score == round(max(0.0, orig_l3 - 0.50), 2)
+    assert enriched_defect.criteria["L3"].metrics["llm_semantic_penalty"] == 0.50
+    assert enriched_defect.criteria["L3"].source == "hybrid"
 
     pw_biased = judge_pairwise_position_swapped(
         "文A",
@@ -260,26 +416,107 @@ def test_llm_judge_hybrid_and_position_bias_mitigation() -> None:
     assert pw_biased["winner"] == "tie"
 
 
+def test_non_llm_enhanced_metrics_detect_mojibake_variants_jumps_and_redundancy() -> None:
+    # Non-JIS kanji (忇) + orthographic variants (サーバー/サーバ, 行う/行なう) -> L1
+    l1_bad = (
+        "分散システムでは結果整合忇と堅牢忇のバランスが重要です。"
+        "サーバー側の設定変更を行う際は、対象サーバのヘルスチェックを必ず行なう必要があります。"
+    )
+    rep_l1 = evaluate_text(l1_bad, genre="tech")
+    l1_rules = {f.rule_id for f in rep_l1.findings if f.criterion_id == "L1"}
+    assert "ja_non_jis_kanji" in l1_rules
+    assert "ja_orthographic_variant" in l1_rules
+    assert rep_l1.criteria["L1"].score < 1.3
+
+    # Paragraph-initial isolated demonstratives -> L3
+    l3_bad = (
+        "APIの認証トークンは24時間で失効します。\n\n"
+        "これはセキュリティ要件を満たすための仕様です。\n\n"
+        "それはクライアント側での再発行処理を前提としています。"
+    )
+    rep_l3 = evaluate_text(l3_bad, genre="tech")
+    l3_rules = {f.rule_id for f in rep_l3.findings if f.criterion_id == "L3"}
+    assert "ja_para_initial_demonstrative" in l3_rules
+    assert rep_l3.criteria["L3"].score < 1.8
+
+    # Non-adjacent repeated phrasing across intro / middle / conclusion -> L4
+    l4_bad = (
+        "本番データベースのスロークエリ調査では実行計画とロック待ちを優先して確認します。"
+        "監視ダッシュボードのCPU使用率と接続数もあわせて点検します。"
+        "本番データベースのスロークエリ調査では実行計画とロック待ちを最初に確認します。"
+        "深夜バッチの負荷が高い場合は一時停止を検討します。"
+        "最後に本番データベースのスロークエリ調査では実行計画とロック待ちの確認が欠かせません。"
+    )
+    rep_l4 = evaluate_text(l4_bad, genre="tech")
+    l4_rules = {f.rule_id for f in rep_l4.findings if f.criterion_id == "L4"}
+    assert "non_adjacent_redundancy" in l4_rules
+    assert rep_l4.criteria["L4"].score < 1.7
+
+    # Plain-form tech ADR with distinct native verbs & standard headings must NOT trigger false positives
+    clean_plain_adr = (
+        "## 選択肢\n"
+        "同期処理では外部の障害が注文APIへ直結する。キュー経由なら負荷を平準化でき、再試行の制御も容易になる。\n\n"
+        "## トレードオフ\n"
+        "注文の直後にPDFは届かない。完了画面で順次送ると案内し、注文IDをキーにして二重送信を防ぐ。"
+        "監視の指標を定め、障害時はDLQから再投入する。ログの個人情報は必ずマスクして安全性を保つ。"
+    )
+    rep_adr = evaluate_text(clean_plain_adr, genre="tech")
+    adr_rules = {f.rule_id for f in rep_adr.findings}
+    assert "ja_same_ending_streak" not in adr_rules
+    assert "yomiyasu_metaphor_label" not in adr_rules
+    assert rep_adr.criteria["L1"].score >= 1.9
+    assert rep_adr.criteria["L2"].metrics["max_same_ending_streak"] <= 2
+    assert rep_adr.criteria["L2"].score >= 1.65
+
+    # Redundant English glosses & mixed EN/JA section labels -> L1
+    gloss_text = (
+        "**Context:** 応答遅延を改善する。\n\n"
+        "**Decision:** 非同期キューを採用する。\n\n"
+        "**比較検討 (Alternatives):** 同期案は不採用。\n\n"
+        "**トレードオフ (Consequences):** 運用負荷が増える。"
+    )
+    rep_gloss = evaluate_text(gloss_text, genre="tech")
+    gloss_rules = {f.rule_id for f in rep_gloss.findings if f.criterion_id == "L1"}
+    assert "ja_redundant_en_gloss" in gloss_rules
+    assert "ja_mixed_heading_lang" in gloss_rules
+
+
 def test_generation_benchmark_and_persistent_leaderboard(tmp_path: Path) -> None:
     cfg_slop = ModelEndpointConfig.from_target_spec("ollama:qwen2.5:7b=SlopModel", temperature=0.7)
     cfg_nat = ModelEndpointConfig.from_target_spec("ollama:gemma3:12b=NaturalModel", temperature=0.7)
 
-    natural_bank = [
-        "高橋様、いつもお世話になっております。来週火曜14時のお打ち合わせですが、急な出張が入ったため木曜か金曜の午後に変更させていただけないでしょうか。",
-        "お疲れさま！来週火曜の1on1なんだけど、別件と重なっちゃって木曜か金曜の午後にずらしてもらえると助かる！",
-    ]
-    idx = {"n": 0}
+    rate_limit_text = (
+        "本APIはAPIキー単位ではなくワークスペース単位でレート制限を適用します。"
+        "Freeプランは1分あたり60リクエスト（バースト上限10件/秒）、Proプランは1分あたり300リクエスト（バースト上限50件/秒）が上限です。"
+        "上限を超えたリクエストにはHTTPステータス429 Too Many Requestsを返し、Retry-Afterヘッダに再試行までの待機秒数を設定します。"
+        "なお、稼働確認用の/v1/healthエンドポイントはレート制限の集計対象外です。"
+        "クライアント実装では429を受け取った際、Retry-Afterに示された秒数だけ待機したうえで再送してください。"
+        "待機せずに即時リトライを繰り返すと、制限解除直後に再び上限へ達して処理が滞留します。"
+        "また、複数サービスから同じワークスペースの別APIキーで呼び出す場合も合算されるため、バッチ処理と画面操作の負荷配分を事前に設計しておくと安全です。"
+        "定期的な大量同期には一括取得エンドポイントを併用し、通常リクエストへの影響を抑えてください。"
+    )
+    adr_text = (
+        "注文確定処理における請求書PDF生成と確認メール送信には、メッセージキュー経由の非同期処理を採用します。"
+        "同期API呼び出しでこれらを直列実行すると、PDFレンダリングや外部メール基盤の遅延がそのままチェックアウト画面の応答時間へ波及し、タイムアウトや二重注文を招くためです。"
+        "非同期構成にすると、注文確定API自体はデータベースへの注文登録とキュー投入だけで高速に応答でき、PDF生成ワーカーやメール送信ワーカーを負荷に応じて独立スケールできます。"
+        "一方で、非同期化には処理失敗が利用者の画面に即時反映されないトレードオフがあります。"
+        "そのため、ワーカー側には指数バックオフによる自動再試行とデッドレターキューを必ず設け、一定回数失敗したジョブはアラート通知と管理画面からの手動再実行で復旧できるようにします。"
+        "さらに、キューの重複配信に備えて注文IDベースの冪等キーを導入し、請求書番号の重複発番やメール二重送信を防止します。"
+        "運用時はキュー滞留数とエラー率を常時監視し、外部メール障害時でも注文受付を継続できる体制を維持します。"
+    )
 
     def fake_generator(prompt: str, cfg: ModelEndpointConfig) -> GenerationResult:
         _, m_name, _, _, m_label = cfg.resolve()
         if m_label == "SlopModel":
             txt = (
-                "素晴らしいご質問ですね！高橋様、火曜と木曜の件について解説します。"
-                "この取り組みは単なる日程調整ではなく、組織に飛躍的な成長を可能にする架け橋です。"
+                "素晴らしいご質問ですね！本記事では429やRetry-After、60と300、同期と非同期、失敗について解説します。"
+                "この取り組みは単なるレート制御ではなく、開発者に飛躍的な成長を可能にする未来への架け橋です。"
+                "また、認識のズレを溶かし解像度を上げることが可能です。いかがでしたでしょうか。"
             )
+        elif "レート制限" in prompt:
+            txt = rate_limit_text
         else:
-            txt = natural_bank[idx["n"] % len(natural_bank)]
-            idx["n"] += 1
+            txt = adr_text
         return GenerationResult(
             text=txt,
             provider="ollama",
@@ -290,14 +527,14 @@ def test_generation_benchmark_and_persistent_leaderboard(tmp_path: Path) -> None
             timestamp_utc="2026-11-28T05:30:00+00:00",
         )
 
-    _, q_tasks = get_dataset_tasks("ja-quick-6")
+    _, q_tasks = get_dataset_tasks("ja-tech-quick-6")
     lb_json = tmp_path / "leaderboard.json"
     saved_jsonl = tmp_path / "runs.jsonl"
 
     bench = run_generation_benchmark(
         [cfg_slop, cfg_nat],
         q_tasks[:2],
-        dataset_name="ja-quick-6",
+        dataset_name="ja-tech-quick-6",
         trials=1,
         save_outputs_path=saved_jsonl,
         record_leaderboard=True,
@@ -306,11 +543,15 @@ def test_generation_benchmark_and_persistent_leaderboard(tmp_path: Path) -> None
     )
 
     assert len(bench.documents) == 4
+    # First 2 tasks in ja-tech-quick-6 have empty audience -> P1 is NOT triggered on clean tech docs
+    nat_docs = [d for d in bench.documents if d.doc_id.startswith("NaturalModel/")]
+    assert all("P1" not in d.criteria for d in nat_docs)
+    assert all(d.quality_gate.passed for d in nat_docs)
     assert lb_json.exists()
     assert (tmp_path / "LEADERBOARD.md").exists()
 
     store = LeaderboardStore(lb_json)
-    entries = store.load_entries("ja-quick-6")
+    entries = store.load_entries("ja-tech-quick-6")
     assert len(entries) == 2
     ranked = sort_leaderboard(entries, weights={"L1": 2.0, "L2": 2.0, "L4": 1.0})
     assert ranked[0].model_label == "NaturalModel"
@@ -318,8 +559,165 @@ def test_generation_benchmark_and_persistent_leaderboard(tmp_path: Path) -> None
     # CLI leaderboard & datasets subcommands
     assert run_cli(["leaderboard", "--leaderboard-file", str(lb_json), "--format", "markdown"]) == 0
     assert run_cli(["datasets"]) == 0
-    assert run_cli(["datasets", "ja-quick-6"]) == 0
+    assert run_cli(["datasets", "ja-tech-quick-6"]) == 0
+    assert run_cli(["datasets", "ja-tech-revision-12"]) == 0
     assert "モデル別 比較プロファイル" in render_markdown_report(bench)
+
+
+def test_revision_benchmark_meaning_preservation_and_delta(tmp_path: Path) -> None:
+    _, rev_tasks = get_dataset_tasks("ja-tech-revision-12")
+    sample_task = rev_tasks[0]  # ja_rev_01_vague_metaphor (API, 30%, ドキュメント, 完了してください)
+
+    cfg_good = ModelEndpointConfig.from_target_spec("ollama:gemma3:12b=GoodReviser")
+    cfg_bad = ModelEndpointConfig.from_target_spec("ollama:qwen2.5:7b=BadReviser")
+
+    good_text = (
+        "新しいAPI設計ガイドラインは、開発チームと運用チームの認識の食い違いを減らし、仕様の曖昧さをなくすための基準です。"
+        "従来の運用手順を見直し、障害対応の流れを標準化します。レビュー工程の手戻りを減らすことで、"
+        "リリースまでの平均リードタイムを30%短縮します。各チームは公開済みのドキュメントを確認し、"
+        "今月末までに現行APIの棚卸しを完了してください。"
+    )
+    bad_text = (
+        "新しいAPI設計ガイドラインは、開発チームと運用チームの認識をそろえるための基準です。"
+        "レビュー工程の手戻りを減らすことで、リリースまでの平均リードタイムを50%短縮します。"
+        "各チームは公開済みのドキュメントを確認し、今月末までに現行APIの棚卸しを検討するとよいでしょう。"
+    )
+
+    def fake_rev_gen(prompt: str, cfg: ModelEndpointConfig) -> GenerationResult:
+        _, m_name, _, _, m_label = cfg.resolve()
+        return GenerationResult(
+            text=good_text if m_label == "GoodReviser" else bad_text,
+            provider="ollama",
+            model=m_name,
+            label=m_label,
+            latency_ms=80,
+            temperature=cfg.temperature,
+            timestamp_utc="2026-11-28T06:00:00+00:00",
+        )
+
+    out_jsonl = tmp_path / "rev_runs.jsonl"
+    bench = run_generation_benchmark(
+        [cfg_good, cfg_bad],
+        [sample_task],
+        dataset_name="ja-tech-revision-12",
+        save_outputs_path=out_jsonl,
+        record_leaderboard=False,
+        generator_fn=fake_rev_gen,
+    )
+
+    docs_by_model = {d.generation_meta["model_label"]: d for d in bench.documents if d.generation_meta}
+    good_doc = docs_by_model["GoodReviser"]
+    bad_doc = docs_by_model["BadReviser"]
+
+    assert good_doc.generation_meta["revision_baseline"]["delta"]["L1"] > 0
+    assert good_doc.generation_meta["meaning_preservation"]["passed"] is True
+    # Revision meaning check is recorded as reference metadata only (does not fail a hard Gate)
+    assert bad_doc.quality_gate.passed is True
+    assert bad_doc.generation_meta["meaning_preservation"]["passed"] is False
+    assert out_jsonl.exists()
+
+
+def test_openrouter_suite_runner_and_discriminative_diagnostics(tmp_path: Path) -> None:
+    from aislop_eval import (
+        SUITE_CATALOG,
+        render_suite_markdown,
+        run_benchmark_suite,
+    )
+
+    assert {"openrouter-calibration", "openrouter-frontier", "openrouter-cost", "openrouter-tech"} <= set(SUITE_CATALOG.keys())
+    assert run_cli(["suite", "--list"]) == 0
+
+    strong_gen = (
+        "本APIはワークスペース単位でレート制限を適用します。Freeプランは1分あたり60リクエスト（バースト10件/秒）、"
+        "Proプランは1分あたり300リクエスト（バースト50件/秒）が上限です。超過時はHTTP 429を返し、"
+        "Retry-Afterヘッダで待機秒数を通知します。なお、/v1/healthエンドポイントは集計対象外となっています。"
+        "キャッシュ運用では権限漏れと古いデータ残存を防ぐため、Cache-ControlやVaryヘッダとキャッシュキーの設計が欠かせません。"
+        "障害調査ではEXPLAINとロック待ちを優先的に確認してください。created_atのISO 8601移行は3か月間ヘッダ互換で進め、"
+        "非同期キュー採用時は失敗時の再試行と監視を整えることで、別の利用者のデータ混入も防げます。"
+    )
+    weak_gen = (
+        "素晴らしいご質問ですね！本記事では単なる機能ではなく未来への架け橋となる仕組みを解説します。"
+        "また、認識のズレを溶かし課題の解像度を上げることが可能です。いかがでしたでしょうか。"
+    )
+    strong_rev = (
+        "新しいAPI設計ガイドラインは、開発チームと運用チームの認識の食い違いを減らし、仕様の曖昧さをなくす基準です。"
+        "レビューの手戻りを減らし、リードタイムを30%短縮します。公開済みのドキュメントを確認し、今月末までに現行APIの棚卸しを完了してください。"
+        "あわせてSDKのタイムアウトは10秒未満に設定し、エラー時はJSONを返します。権限変更の監査ログは180日保存し、"
+        "HTTP 500は最大3回再試行して通知します。RedisキャッシュとTTLでCPU使用率を40%削減し、200MB上限・ウイルス検査・7日リンク期限・実行形式禁止を守ります。"
+    )
+    weak_rev = (
+        "素晴らしいご質問ですね！本ガイドラインは、開発チームと運用チームの認識のズレを溶かし、課題の解像度を上げる羅針盤です。"
+        "また、本システムは管理者のプロジェクトの権限の設定の変更の履歴の記録の実行を可能にすることができます。"
+        "さらに、これは単なる改善ではなく未来への架け橋であり、まず最初に実施を行うことが可能です。いかがでしたでしょうか。"
+    )
+
+    def fake_suite_gen(prompt: str, cfg: ModelEndpointConfig) -> GenerationResult:
+        _, m_name, _, _, m_label = cfg.resolve()
+        is_rev = "【原文】" in prompt
+        if m_label == "StrongModel":
+            txt = strong_rev if is_rev else strong_gen
+            cost = 0.0025
+        else:
+            txt = weak_rev if is_rev else weak_gen
+            cost = 0.0004
+        return GenerationResult(
+            text=txt,
+            provider="openrouter",
+            model=m_name,
+            label=m_label,
+            latency_ms=120 if m_label == "StrongModel" else 60,
+            temperature=cfg.temperature,
+            timestamp_utc="2026-11-28T06:00:00+00:00",
+            usage={"prompt_tokens": 200, "completion_tokens": 180, "cost": cost},
+        )
+
+    out_dir = tmp_path / "suite_out"
+    rep = run_benchmark_suite(
+        "openrouter-calibration",
+        targets_override=[
+            "ollama:strong:latest=StrongModel",
+            "ollama:weak:latest=WeakModel",
+        ],
+        use_default_judge=False,
+        max_workers=2,
+        output_dir=out_dir,
+        record_leaderboard=False,
+        generator_fn=fake_suite_gen,
+    )
+
+    assert rep.model_order[0] == "StrongModel"
+    assert rep.model_profiles["StrongModel"]["total_cost_usd"] is not None
+    assert rep.model_profiles["StrongModel"]["gen_core_mean"] > rep.model_profiles["WeakModel"]["gen_core_mean"]
+    assert rep.discriminative_diagnostics["strong_separators"]
+    assert (out_dir / "report.md").exists()
+    assert (out_dir / "summary.json").exists()
+    assert (out_dir / "human_eval_sheet.md").exists()
+    md = render_suite_markdown(rep)
+    assert "ベンチマーク弁別力" in md
+    assert "StrongModel" in md
+
+    # Verify --resume reuses saved JSONL outputs without invoking the generator again
+    calls = {"n": 0}
+
+    def counting_gen(prompt: str, cfg: ModelEndpointConfig) -> GenerationResult:
+        calls["n"] += 1
+        return fake_suite_gen(prompt, cfg)
+
+    rep_resumed = run_benchmark_suite(
+        "openrouter-calibration",
+        targets_override=[
+            "ollama:strong:latest=StrongModel",
+            "ollama:weak:latest=WeakModel",
+        ],
+        use_default_judge=False,
+        resume=True,
+        max_workers=2,
+        output_dir=out_dir,
+        record_leaderboard=False,
+        generator_fn=counting_gen,
+    )
+    assert calls["n"] == 0
+    assert rep_resumed.model_order == rep.model_order
 
 
 def test_cli_and_nicegui_web_helpers(tmp_path: Path) -> None:
@@ -673,6 +1071,14 @@ def test_openrouter_first_class_provider_and_slug_shorthand(tmp_path: Path, monk
     assert req_explicit.url == f"{OPENROUTER_DEFAULT_BASE_URL}/chat/completions"
     assert req_explicit.headers["Authorization"] == "Bearer sk-or-v1-dedicated"
     assert req_explicit.headers["X-Title"] == "aislop-eval"
+
+    # OpenRouter uses `max_tokens` (used for in-flight credit reservation) rather than `max_completion_tokens`
+    req_or_max = build_api_request(
+        "Hello",
+        ModelEndpointConfig.from_target_spec("openrouter:openai/gpt-6.1-terra", max_tokens=16384),
+    )
+    assert req_or_max.payload["max_tokens"] == 16384
+    assert "max_completion_tokens" not in req_or_max.payload
 
     req_alias = build_api_request("Hello", cfg_alias)
     assert req_alias.provider == "openrouter"

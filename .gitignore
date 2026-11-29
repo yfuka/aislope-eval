@@ -10,3 +10,4 @@ build/
 !.env.example
 human_eval_sheet.md
 human_eval_key.json
+results/
