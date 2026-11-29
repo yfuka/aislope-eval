@@ -15,7 +15,11 @@ from aislop_eval.benchmark.leaderboard import DEFAULT_LEADERBOARD_PATH, Leaderbo
 from aislop_eval.core.diversity import compute_corpus_criterion_means, evaluate_homogenization
 from aislop_eval.core.evaluator import evaluate_document
 from aislop_eval.core.models import CorpusReport, DocumentReport, EvalTask
-from aislop_eval.llm.judge import JudgeConfig, apply_llm_judge_to_document
+from aislop_eval.llm.judge import (
+    JudgeConfig,
+    apply_llm_judge_to_document,
+    evaluate_revision_meaning_preservation,
+)
 from aislop_eval.llm.providers import (
     GenerationResult,
     ModelEndpointConfig,
@@ -364,12 +368,14 @@ def run_generation_benchmark(
                 must_include=job.task.must_include,
                 min_chars=job.task.min_chars,
                 max_chars=job.task.max_chars,
+                evaluate_p1=job.task.evaluate_p1,
             )
             doc_rep.generation_meta = {
                 "model_label": gen_res.label,
                 "provider": gen_res.provider,
                 "model": gen_res.model,
                 "task_id": job.task.task_id,
+                "task_type": job.task.task_type,
                 "pair_group": job.task.pair_group,
                 "trial": job.trial_idx,
                 "temperature": gen_res.temperature,
@@ -390,6 +396,30 @@ def run_generation_benchmark(
                     task_prompt=job.task.prompt,
                 )
 
+            if job.task.source_text.strip():
+                base_rep = evaluate_document(
+                    job.task.source_text,
+                    doc_id=f"{job.doc_id}#source",
+                    language=job.task.language,
+                    genre=job.task.genre,
+                )
+                # Record local yomiyasu_diff meaning-shift diagnostics as reference only (no hard gate).
+                mp_res = evaluate_revision_meaning_preservation(
+                    job.task.source_text,
+                    gen_res.text,
+                    genre=job.task.genre,
+                    config=None,
+                )
+                doc_rep.generation_meta["meaning_preservation"] = mp_res
+                doc_rep.generation_meta["revision_baseline"] = {
+                    "source_scores": {k: v.score for k, v in base_rep.criteria.items()},
+                    "delta": {
+                        k: round(doc_rep.criteria[k].score - base_rep.criteria[k].score, 2)
+                        for k in doc_rep.criteria
+                        if k in base_rep.criteria
+                    },
+                }
+
             jsonl_row = {
                 "id": job.doc_id,
                 "model": gen_res.label,
@@ -397,6 +427,7 @@ def run_generation_benchmark(
                 "model_name": gen_res.model,
                 "dataset": dataset_name,
                 "task_id": job.task.task_id,
+                "task_type": job.task.task_type,
                 "pair_group": job.task.pair_group,
                 "trial": job.trial_idx,
                 "genre": job.task.genre,
@@ -407,7 +438,16 @@ def run_generation_benchmark(
                 "inference_params": gen_res.inference_params,
                 "latency_ms": gen_res.latency_ms,
                 "timestamp_utc": gen_res.timestamp_utc,
+                "usage": gen_res.usage,
             }
+            if job.task.source_text.strip():
+                jsonl_row["source_text"] = job.task.source_text
+            if save_outputs_path is not None:
+                with callback_lock:
+                    part_p = Path(f"{save_outputs_path}.part")
+                    part_p.parent.mkdir(parents=True, exist_ok=True)
+                    with part_p.open("a", encoding="utf-8") as fp:
+                        fp.write(json.dumps(jsonl_row, ensure_ascii=False) + "\n")
             _finish_item(job, latency_ms=gen_res.latency_ms, char_count=doc_rep.char_count)
             return _JobOutcome(
                 job=job,
@@ -428,6 +468,11 @@ def run_generation_benchmark(
         except Exception as exc:
             _fail_item(job, exc)
             raise
+
+    if save_outputs_path is not None:
+        part_p = Path(f"{save_outputs_path}.part")
+        part_p.parent.mkdir(parents=True, exist_ok=True)
+        part_p.write_text("", encoding="utf-8")
 
     mode_desc = f"並列数 {effective_workers}" if effective_workers > 1 else "直列実行"
     start_msg = (
@@ -526,6 +571,9 @@ def run_generation_benchmark(
             "\n".join(json.dumps(r, ensure_ascii=False) for r in saved_jsonl_rows) + "\n",
             encoding="utf-8",
         )
+        part_p = Path(f"{save_outputs_path}.part")
+        if part_p.exists():
+            part_p.unlink()
 
     model_summaries: dict[str, dict[str, Any]] = {}
     for m_label, m_docs in per_model_docs.items():
@@ -545,7 +593,10 @@ def run_generation_benchmark(
             for d in m_docs
             if d.generation_meta and "latency_ms" in d.generation_meta
         ]
-        model_summaries[m_label] = {
+        rev_docs = [
+            d for d in m_docs if d.generation_meta and "meaning_preservation" in d.generation_meta
+        ]
+        summary_entry: dict[str, Any] = {
             "document_count": len(m_docs),
             "quality_gate_pass_rate": round(
                 sum(1 for d in m_docs if d.quality_gate.passed) / max(len(m_docs), 1), 3
@@ -557,6 +608,22 @@ def run_generation_benchmark(
             "u4_homogenization_grade": u4_grade_val,
             "u4_metrics": u4_metrics,
         }
+        if rev_docs:
+            mp_pass_cnt = sum(
+                1
+                for d in rev_docs
+                if (d.generation_meta or {}).get("meaning_preservation", {}).get("passed")
+            )
+            delta_acc: dict[str, list[float]] = {}
+            for d in rev_docs:
+                deltas = (d.generation_meta or {}).get("revision_baseline", {}).get("delta", {})
+                for k, v in deltas.items():
+                    delta_acc.setdefault(k, []).append(float(v))
+            summary_entry["meaning_preservation_pass_rate"] = round(mp_pass_cnt / len(rev_docs), 3)
+            summary_entry["revision_delta_means"] = {
+                k: round(statistics.mean(vs), 2) for k, vs in delta_acc.items()
+            }
+        model_summaries[m_label] = summary_entry
 
     top_homog = None
     top_corpus_metrics: dict[str, Any] = {}

@@ -1,4 +1,4 @@
-"""Versioned benchmark dataset loader with contrastive pragmatic pairs and constraint gates."""
+"""Versioned business & technical document benchmark dataset loader (pure L1-L4)."""
 
 from __future__ import annotations
 
@@ -10,42 +10,155 @@ from aislop_eval.core.models import EvalTask
 
 _DATA_DIR = Path(__file__).parent / "data"
 
-_JA_QUICK_6_IDS = (
-    "ja_mail_02_resched_formal",
-    "ja_casual_02_resched_peer",
-    "ja_mail_04_decline_formal",
-    "ja_tech_01_db_index",
-    "ja_tech_04_code_review",
-    "ja_essay_01_morning",
+_JA_BIZ_QUICK_6_IDS = (
+    "ja_biz_plan_01_saas_ringi",
+    "ja_biz_plan_03_support_outsource",
+    "ja_biz_rep_02_invoice_incident",
+    "ja_biz_mail_01_quote_delay",
+    "ja_biz_mail_05_price_revision",
+    "ja_biz_doc_03_expense_manual",
+)
+
+_JA_BIZ_REVISION_QUICK_6_IDS = (
+    "ja_biz_rev_01_buzzword_metaphor",
+    "ja_biz_rev_02_double_honorific_calque",
+    "ja_biz_rev_05_overlong_apology",
+    "ja_biz_rev_06_monotonous_style_mix",
+    "ja_biz_rev_07_connective_demo",
+    "ja_biz_rev_10_sate_itadaku_cushion",
+)
+
+_JA_TECH_QUICK_6_IDS = (
+    "ja_tech_spec_01_rate_limit",
+    "ja_tech_arch_02_sync_vs_async",
+    "ja_tech_guide_03_slow_query",
+    "ja_tech_comm_02_release_note",
+    "ja_tech_pair_01_cache_dev",
+    "ja_tech_pair_02_cache_biz",
+)
+
+_JA_TECH_REVISION_QUICK_6_IDS = (
+    "ja_rev_01_vague_metaphor",
+    "ja_rev_02_calque_translation",
+    "ja_rev_04_noun_stack",
+    "ja_rev_05_overlong_clause",
+    "ja_rev_07_connective_demo",
+    "ja_rev_12_mixed_dense_spec",
 )
 
 DATASET_CATALOG: dict[str, dict[str, Any]] = {
-    "ja-core-24": {
-        "file": "ja_core_24.jsonl",
+    "ja-biz-24": {
+        "file": "ja_biz_24.jsonl",
         "language": "ja",
+        "task_type": "generation",
         "count": 24,
-        "description": "日本語標準ベンチマーク（業務メール・技術解説・日常チャット・エッセイ各6問、同一用件の上下・親疎対照ペア4組＋必須条件チェック付き）",
+        "description": (
+            "日本語ビジネス文書標準ベンチマーク（企画・提案・稟議6・報告・共有6・"
+            "依頼・社外メール6・解説・FAQ・マニュアル6問）。リズムと言葉遣いを含む純粋L1〜L4で評価"
+        ),
     },
-    "ja-quick-6": {
-        "file": "ja_core_24.jsonl",
-        "subset_ids": _JA_QUICK_6_IDS,
+    "ja-biz-quick-6": {
+        "file": "ja_biz_24.jsonl",
+        "subset_ids": _JA_BIZ_QUICK_6_IDS,
         "language": "ja",
+        "task_type": "generation",
         "count": 6,
-        "description": "日本語高速診断セット（対照ペア・依頼辞退・技術解説・PRレビュー・エッセイの代表6問）",
+        "description": (
+            "日本語ビジネス文書・高速診断セット（稟議書・比較検討メモ・誤送信トラブル報告・"
+            "見積遅延お詫びメール・価格改定案内メール・経費精算マニュアルの代表6問）"
+        ),
     },
-    "en-core-12": {
-        "file": "en_core_12.jsonl",
-        "language": "en",
+    "ja-biz-revision-12": {
+        "file": "ja_biz_revision_12.jsonl",
+        "language": "ja",
+        "task_type": "revision",
         "count": 12,
-        "description": "英語標準ベンチマーク（業務メール・技術解説・Slack雑談・エッセイ各3問、対照ペア2組＋必須条件チェック付き）",
+        "description": (
+            "日本語ビジネス文書・推敲ベンチマーク（バズワード・二重敬語・単調リズム・文体混在・"
+            "させていただく連発・過剰クッション等を含む原文12問。推敲後のL1〜L4と改善幅Δを計測）"
+        ),
+    },
+    "ja-biz-revision-quick-6": {
+        "file": "ja_biz_revision_12.jsonl",
+        "subset_ids": _JA_BIZ_REVISION_QUICK_6_IDS,
+        "language": "ja",
+        "task_type": "revision",
+        "count": 6,
+        "description": (
+            "日本語ビジネス文書・推敲 高速診断セット（バズワード・二重敬語・過長お詫びメール・"
+            "単調リズム/文体混在・接続詞/指示語・させていただく/過剰クッションの厳選6問）"
+        ),
+    },
+    "ja-tech-24": {
+        "file": "ja_tech_24.jsonl",
+        "language": "ja",
+        "task_type": "generation",
+        "count": 24,
+        "description": (
+            "日本語技術文書標準ベンチマーク（仕様書5・設計比較ADR5・手順書4・実務技術文書4・"
+            "読者レベル別解説6問）。全24問を純粋なコア4軸（L1〜L4）で評価"
+        ),
+    },
+    "ja-tech-quick-6": {
+        "file": "ja_tech_24.jsonl",
+        "subset_ids": _JA_TECH_QUICK_6_IDS,
+        "language": "ja",
+        "task_type": "generation",
+        "count": 6,
+        "description": (
+            "日本語技術文書・高速診断セット（条件分岐仕様書・ADR比較・障害ランブック・"
+            "破壊的変更リリースノート・開発者/非エンジニア向け解説の代表6問）"
+        ),
+    },
+    "ja-tech-revision-12": {
+        "file": "ja_tech_revision_12.jsonl",
+        "language": "ja",
+        "task_type": "revision",
+        "count": 12,
+        "description": (
+            "日本語技術文書・推敲ベンチマーク（L1〜L4の典型的な読みづらさを含む原文12問。"
+            "推敲後のL1〜L4スコアと原文からの改善幅Δを計測）"
+        ),
+    },
+    "ja-tech-revision-quick-6": {
+        "file": "ja_tech_revision_12.jsonl",
+        "subset_ids": _JA_TECH_REVISION_QUICK_6_IDS,
+        "language": "ja",
+        "task_type": "revision",
+        "count": 6,
+        "description": (
+            "日本語技術文書・推敲 高速診断セット（曖昧比喩・英語直訳調・名詞詰め込み・"
+            "過長文/二重否定・接続詞/指示語・複合仕様ドラフトの厳選6問）"
+        ),
+    },
+    "en-tech-12": {
+        "file": "en_tech_12.jsonl",
+        "language": "en",
+        "task_type": "generation",
+        "count": 12,
+        "description": (
+            "英語技術文書ベンチマーク（API仕様3・設計比較ADR3・ランブック1・PR/リリース/ポストモーテム3・"
+            "読者レベル別解説2問）"
+        ),
     },
 }
 
-# Backwards-compatible aliases
+# Backwards-compatible and convenience aliases
 _ALIASES = {
-    "ja-mini": "ja-quick-6",
-    "ja-standard": "ja-core-24",
-    "en-mini": "en-core-12",
+    "ja-biz": "ja-biz-24",
+    "ja-biz-6": "ja-biz-quick-6",
+    "ja-biz-rev": "ja-biz-revision-12",
+    "ja-biz-rev-12": "ja-biz-revision-12",
+    "ja-biz-rev-6": "ja-biz-revision-quick-6",
+    "ja-core-24": "ja-tech-24",
+    "ja-standard": "ja-tech-24",
+    "ja-quick-6": "ja-tech-quick-6",
+    "ja-mini": "ja-tech-quick-6",
+    "ja-revision": "ja-tech-revision-12",
+    "ja-revision-12": "ja-tech-revision-12",
+    "ja-revision-6": "ja-tech-revision-quick-6",
+    "en-core-12": "en-tech-12",
+    "en-mini": "en-tech-12",
 }
 
 
@@ -54,6 +167,11 @@ def list_datasets_metadata() -> dict[str, dict[str, Any]]:
 
 
 def _parse_task_dict(obj: dict[str, Any], idx: int) -> EvalTask:
+    raw_type = str(obj.get("task_type") or ("revision" if obj.get("source_text") else "generation"))
+    task_type = "revision" if raw_type == "revision" else "generation"
+    eval_p1 = obj.get("evaluate_p1")
+    if eval_p1 is not None:
+        eval_p1 = bool(eval_p1)
     return EvalTask(
         task_id=str(obj.get("id") or obj.get("task_id") or f"task_{idx:02d}"),
         prompt=str(obj["prompt"]),
@@ -65,6 +183,9 @@ def _parse_task_dict(obj: dict[str, Any], idx: int) -> EvalTask:
         must_include=list(obj.get("must_include", [])),
         min_chars=obj.get("min_chars"),
         max_chars=obj.get("max_chars"),
+        task_type=task_type,
+        source_text=str(obj.get("source_text", "")),
+        evaluate_p1=eval_p1,
     )
 
 
@@ -90,7 +211,7 @@ def load_tasks_from_file(path: str | Path) -> list[EvalTask]:
 
 
 def get_dataset_tasks(name_or_path: str) -> tuple[str, list[EvalTask]]:
-    """Load tasks by built-in dataset name (e.g. 'ja-core-24') or custom JSONL/JSON path."""
+    """Load tasks by built-in dataset name (e.g. 'ja-tech-24') or custom JSONL/JSON path."""
     resolved = _ALIASES.get(name_or_path, name_or_path)
     if resolved in DATASET_CATALOG:
         spec = DATASET_CATALOG[resolved]

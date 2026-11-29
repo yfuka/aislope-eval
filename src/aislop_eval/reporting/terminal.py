@@ -43,7 +43,7 @@ def _leaderboard_columns(entries: list[LeaderboardEntry]) -> list[str]:
         for e in entries
     )
     if has_new or not entries:
-        return ["L1", "L2", "L3", "L4", "P1", "U4"]
+        return ["L1", "L2", "L3", "L4", "U4"]
     return ["U1", "U2", "U3", "U4", "J1", "J2", "J3"]
 
 
@@ -79,7 +79,6 @@ def render_terminal_report(corpus: CorpusReport, console: Console | None = None)
         overview.add_column("文書ID", style="bold")
         overview.add_column("ジャンル", justify="center")
         overview.add_column("文字数", justify="right")
-        overview.add_column("前提", justify="center")
         all_cids: list[str] = []
         for d in corpus.documents:
             for k in d.criteria:
@@ -89,8 +88,7 @@ def render_terminal_report(corpus: CorpusReport, console: Console | None = None)
             overview.add_column(cid, justify="right")
 
         for d in corpus.documents[:30]:
-            gate_txt = "[green]PASS[/green]" if d.quality_gate.passed else "[red]FAIL[/red]"
-            row = [d.doc_id, d.genre, str(d.char_count), gate_txt]
+            row = [d.doc_id, d.genre, str(d.char_count)]
             for cid in all_cids:
                 if cid in d.criteria:
                     cs = d.criteria[cid]
@@ -128,7 +126,6 @@ def _render_model_summaries_terminal(
     )
     tbl.add_column("モデル", style="bold cyan")
     tbl.add_column("件数", justify="right")
-    tbl.add_column("前提合格", justify="right")
     for cid in all_cids:
         tbl.add_column(cid, justify="right")
     tbl.add_column("U4(多様性)", justify="right")
@@ -136,12 +133,9 @@ def _render_model_summaries_terminal(
     tbl.add_column("平均ms", justify="right")
 
     for m_label, info in model_summaries.items():
-        pass_rate = info.get("quality_gate_pass_rate", 1.0) * 100.0
-        pr_col = "green" if pass_rate >= 99.9 else ("yellow" if pass_rate >= 80.0 else "red")
         row = [
             m_label,
             str(info.get("document_count", 0)),
-            f"[{pr_col}]{pass_rate:.0f}%[/{pr_col}]",
         ]
         means = info.get("criterion_means", {})
         for cid in all_cids:
@@ -167,11 +161,6 @@ def _render_model_summaries_terminal(
 
 
 def _render_single_doc_terminal(doc: DocumentReport, con: Console) -> None:
-    gate_str = (
-        "[bold green]合格 (問題なし)[/bold green]"
-        if doc.quality_gate.passed
-        else f"[bold red]不合格: {'; '.join(doc.quality_gate.issues)}[/bold red]"
-    )
     diag = doc.diagnostic_signals or {}
     diag_line = (
         f"[dim]補助診断 (非減点): 文長平均={diag.get('sentence_length_mean', 0):.1f} / "
@@ -189,7 +178,6 @@ def _render_single_doc_terminal(doc: DocumentReport, con: Console) -> None:
             f"[bold]ID:[/bold] {doc.doc_id}  |  [bold]言語:[/bold] {doc.language}  |  "
             f"[bold]ジャンル:[/bold] {doc.genre}  |  [bold]文字数:[/bold] {doc.char_count} "
             f"(散文 {doc.prose_char_count}字 / {doc.sentence_count}文)\n"
-            f"[bold]前提ゲート (事実・指示条件):[/bold] {gate_str}\n"
             f"{diag_line}",
             title=f"[bold]読みやすさ評価レポート: {doc.doc_id}[/bold]",
             border_style="blue",
@@ -336,21 +324,17 @@ def render_leaderboard_terminal(
     tbl.add_column("モデル", style="bold cyan")
     tbl.add_column("データセット", justify="center")
     tbl.add_column("件数", justify="right")
-    tbl.add_column("前提合格", justify="right")
     for cid in cols:
         tbl.add_column(cid, justify="right")
-    tbl.add_column("参考平均", justify="right", style="bold")
+    tbl.add_column("L1-L4平均", justify="right", style="bold")
     tbl.add_column("記録日時", style="dim")
 
     for rank, e in enumerate(entries, start=1):
-        pr = e.quality_gate_pass_rate * 100.0
-        pr_col = "green" if pr >= 99.9 else ("yellow" if pr >= 80.0 else "red")
         row = [
             str(rank),
             e.model_label,
             e.dataset or "custom",
             str(e.document_count),
-            f"[{pr_col}]{pr:.0f}%[/{pr_col}]",
         ]
         for cid in cols:
             val = e.u4_homogenization_score if cid == "U4" else e.criterion_means.get(cid)
@@ -365,8 +349,8 @@ def render_leaderboard_terminal(
 
     con.print(tbl)
     con.print(
-        "[dim]※ 参考平均はコア読みやすさ軸の平均です（U4多様性は独立の補助診断）。"
-        "用途に応じて L1〜L4・P1 の個別列を確認してください。[/dim]"
+        "[dim]※ L1-L4平均はコア読みやすさ4軸の平均です（U4多様性は独立の補助診断）。"
+        "用途に応じて L1〜L4 の個別列を確認してください。[/dim]"
     )
 
 
@@ -390,20 +374,18 @@ def render_datasets_terminal(
 
     tbl = Table(title=f"データセット詳細: {selected_name} ({len(tasks)}課題)", box=box.ROUNDED)
     tbl.add_column("ID", style="bold")
-    tbl.add_column("ジャンル", justify="center")
-    tbl.add_column("対照ペア", justify="center", style="magenta")
-    tbl.add_column("想定相手・場面", width=22)
+    tbl.add_column("種別", justify="center")
+    tbl.add_column("カテゴリ", width=26)
     tbl.add_column("プロンプト（抜粋）")
-    tbl.add_column("必須語条件", width=16)
     for t in tasks:
-        short_p = t.prompt if len(t.prompt) <= 56 else t.prompt[:55] + "…"
+        short_p = t.prompt.replace("\n", " ")
+        short_p = short_p if len(short_p) <= 72 else short_p[:71] + "…"
+        kind_label = "推敲" if t.task_type == "revision" else "生成"
         tbl.add_row(
             t.task_id,
-            t.genre,
-            t.pair_group or "-",
-            t.audience,
+            kind_label,
+            t.subgenre or t.genre,
             short_p,
-            ", ".join(t.must_include) or "-",
         )
     con.print(tbl)
 

@@ -26,17 +26,16 @@ def render_markdown_report(corpus: CorpusReport) -> str:
         ds_label = f"（データセット: `{corpus.dataset_name}`）" if corpus.dataset_name else ""
         lines.append(f"## モデル別 比較プロファイル{ds_label}（0.0〜2.0：高いほど読みやすい）")
         lines.append("")
-        header = "| モデル | 件数 | 前提合格率 | " + " | ".join(all_cids) + " | U4 (多様性) | 平均文字数 |"
-        sep = "|---|---:|---:|" + "---:|" * len(all_cids) + "---:|---:|"
+        header = "| モデル | 件数 | " + " | ".join(all_cids) + " | U4 (多様性) | 平均文字数 |"
+        sep = "|---|---:|" + "---:|" * len(all_cids) + "---:|---:|"
         lines.extend([header, sep])
         for m_label, info in corpus.model_summaries.items():
             means = info.get("criterion_means", {})
             c_cells = [f"{means[k]:.2f}" if k in means else "-" for k in all_cids]
             u4_v = info.get("u4_homogenization_score")
             u4_str = f"{float(u4_v):.2f}" if u4_v is not None else "-"
-            pr = info.get("quality_gate_pass_rate", 1.0) * 100.0
             lines.append(
-                f"| `{m_label}` | {info.get('document_count', 0)} | {pr:.0f}% | "
+                f"| `{m_label}` | {info.get('document_count', 0)} | "
                 + " | ".join(c_cells)
                 + f" | {u4_str} | {info.get('mean_chars', 0):.0f} |"
             )
@@ -98,7 +97,6 @@ def render_markdown_report(corpus: CorpusReport) -> str:
         )
 
     for doc in corpus.documents:
-        gate = "合格" if doc.quality_gate.passed else f"不合格（{', '.join(doc.quality_gate.issues)}）"
         diag = doc.diagnostic_signals or {}
         diag_summary = (
             f"文長平均 `{diag.get('sentence_length_mean', 0):.1f}` / "
@@ -112,7 +110,6 @@ def render_markdown_report(corpus: CorpusReport) -> str:
                 f"## 文書レポート：`{doc.doc_id}`",
                 "",
                 f"- **言語**: `{doc.language}` / **想定ジャンル**: `{doc.genre}` / **文字数**: {doc.char_count}字（散文 {doc.prose_char_count}字・{doc.sentence_count}文）",
-                f"- **前提ゲート**: {gate}",
                 f"- **補助診断（非減点）**: {diag_summary}",
                 "",
                 "| 区分 | ID | 評価軸 | スコア (0〜2) | 判定 | サマリー |",
@@ -146,8 +143,8 @@ def render_leaderboard_markdown(entries: list[LeaderboardEntry]) -> str:
         "",
         "> 各基準は **0.00〜2.00点**（高いほどネイティブにとって読みやすい）。参考平均はコア読みやすさ軸の平均で、U4（出力多様性）は独立した補助診断です。",
         "",
-        "| # | モデル | データセット | 件数 | 前提合格 | " + " | ".join(cols) + " | 参考平均 | 平均字数 | 記録日時 |",
-        "|---:|---|---|---:|---:|" + "---:|" * len(cols) + "---:|---:|---|",
+        "| # | モデル | データセット | 件数 | " + " | ".join(cols) + " | L1-L4平均 | 平均字数 | 記録日時 |",
+        "|---:|---|---|---:|" + "---:|" * len(cols) + "---:|---:|---|",
     ]
     for rank, e in enumerate(entries, start=1):
         cells: list[str] = []
@@ -156,8 +153,8 @@ def render_leaderboard_markdown(entries: list[LeaderboardEntry]) -> str:
             cells.append(f"{float(v):.2f}" if v is not None else "-")
         lines.append(
             f"| {rank} | `{e.model_label}` | `{e.dataset or 'custom'}` | {e.document_count} | "
-            f"{e.quality_gate_pass_rate * 100:.0f}% | " + " | ".join(cells) +
-            f" | **{e.reference_mean:.2f}** | {e.mean_chars:.0f} | {e.recorded_at[:16].replace('T', ' ')} |"
+            + " | ".join(cells)
+            + f" | **{e.reference_mean:.2f}** | {e.mean_chars:.0f} | {e.recorded_at[:16].replace('T', ' ')} |"
         )
     lines.append("")
     return "\n".join(lines)

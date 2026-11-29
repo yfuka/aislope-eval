@@ -123,13 +123,11 @@ def sort_leaderboard(
 ) -> list[LeaderboardEntry]:
     def _key(e: LeaderboardEntry) -> tuple[float, float]:
         if weights is not None:
-            return (e.weighted_score(weights), e.quality_gate_pass_rate)
-        if sort_by == "gate":
-            return (e.quality_gate_pass_rate, e.reference_mean)
+            return (e.weighted_score(weights), e.reference_mean)
         if sort_by == "U4":
             return (e.u4_homogenization_score if e.u4_homogenization_score is not None else -1.0, e.reference_mean)
         if sort_by in e.criterion_means:
             return (e.criterion_means[sort_by], e.reference_mean)
-        return (e.reference_mean, e.quality_gate_pass_rate)
+        return (e.reference_mean, e.u4_homogenization_score if e.u4_homogenization_score is not None else 0.0)
 
     return sorted(entries, key=_key, reverse=True)
