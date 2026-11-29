@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 import json
 from pathlib import Path
+import statistics
 import threading
 import time
 from typing import Any, Callable, Literal
@@ -29,9 +30,9 @@ from aislop_eval.benchmark.runner import (
     BenchmarkProgress,
     run_generation_benchmark,
 )
-from aislop_eval.core.diversity import evaluate_homogenization
+from aislop_eval.core.diversity import compute_corpus_criterion_means, evaluate_homogenization
 from aislop_eval.core.evaluator import evaluate_document
-from aislop_eval.core.models import CorpusReport, DocumentReport, EvalTask, Genre
+from aislop_eval.core.models import CorpusReport, DocumentReport, EvalTask
 from aislop_eval.llm.judge import (
     JudgeConfig,
     apply_llm_judge_to_document,
@@ -81,14 +82,115 @@ _GRADE_BADGE = {
     "bad": ("red", "× 読みづらい"),
 }
 
-_GENRE_OPTIONS = {
-    "general": "汎用 (general)",
-    "business": "ビジネス文書・企画/報告/マニュアル (business)",
-    "business_email": "業務メール・依頼/お詫び (business_email)",
-    "tech": "技術記事・仕様書・ADR (tech)",
-    "casual": "日常チャット・SNS (casual)",
-    "essay": "エッセイ・コラム (essay)",
-}
+_GLOBAL_UI_STYLE_HTML = """
+<style>
+  body {
+    background-color: #f1f5f9 !important;
+  }
+  .q-tab-panels {
+    background-color: transparent !important;
+  }
+  .q-tab-panel {
+    background-color: #ffffff;
+    border: 1px solid #cbd5e1;
+    border-radius: 12px;
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06);
+  }
+  /* Make textareas, inputs, selects, and number boxes unmistakable and easy to read */
+  .q-field--outlined .q-field__control {
+    background-color: #ffffff !important;
+    border-radius: 8px !important;
+    transition: box-shadow 0.15s ease, border-color 0.15s ease;
+  }
+  .q-field--outlined .q-field__control:before {
+    border: 1.5px solid #64748b !important;
+    border-radius: 8px !important;
+  }
+  .q-field--outlined:hover .q-field__control:before {
+    border-color: #334155 !important;
+  }
+  .q-field--outlined.q-field--focused .q-field__control:after {
+    border-width: 2px !important;
+    border-color: #2563eb !important;
+    border-radius: 8px !important;
+  }
+  .q-field--outlined.q-field--focused .q-field__control {
+    box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.16) !important;
+  }
+  .q-field--standard .q-field__control:before {
+    border-bottom: 1.5px solid #64748b !important;
+  }
+  .q-field__label {
+    color: #334155 !important;
+    font-weight: 500;
+  }
+  .q-field__native,
+  .q-field__input {
+    color: #0f172a !important;
+    line-height: 1.65 !important;
+  }
+  .q-field__native::placeholder,
+  .q-field__input::placeholder {
+    color: #64748b !important;
+    opacity: 1 !important;
+  }
+  .q-textarea .q-field__control {
+    background-color: #ffffff !important;
+  }
+  /* Distinct frames for benchmark prompts and side-by-side model outputs */
+  .aislop-prompt-box {
+    background-color: #f8fafc;
+    border: 1.5px solid #94a3b8;
+    border-radius: 10px;
+    padding: 12px 14px;
+  }
+  .aislop-output-card {
+    background-color: #ffffff;
+    border: 1.5px solid #94a3b8;
+    border-radius: 10px;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
+  }
+  .aislop-output-body {
+    background-color: #ffffff;
+    border: 1.5px solid #cbd5e1;
+    border-radius: 8px;
+    padding: 12px 14px;
+    color: #0f172a;
+    line-height: 1.7;
+  }
+  .aislop-output-body pre {
+    overflow-x: auto;
+    max-width: 100%;
+    background-color: #f8fafc;
+    border: 1px solid #e2e8f0;
+    border-radius: 6px;
+    padding: 8px 10px;
+  }
+  .aislop-output-body table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.82rem;
+    margin: 8px 0;
+  }
+  .aislop-output-body th,
+  .aislop-output-body td {
+    border: 1px solid #cbd5e1;
+    padding: 4px 8px;
+  }
+  .aislop-output-body th {
+    background-color: #f1f5f9;
+  }
+  .aislop-plain-text {
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-family: inherit;
+    font-size: 0.9rem;
+    line-height: 1.7;
+    color: #0f172a;
+    margin: 0;
+  }
+</style>
+"""
 
 _JUDGE_OPTIONS = {
     "none": "使わない（ローカル高速解析のみ）",
@@ -578,7 +680,6 @@ class _SimpleTaskTracker:
 
 def _evaluate_multi_text(
     raw_input: str,
-    genre: Genre,
     audience: str,
     judge_prov: str,
     judge_model: str,
@@ -609,7 +710,6 @@ def _evaluate_multi_text(
         rep = evaluate_document(
             ch,
             doc_id=doc_id,
-            genre=genre,
             audience=audience,
         )
         if j_cfg is not None:
@@ -653,7 +753,6 @@ def _evaluate_multi_text(
 def _run_compare_evaluation(
     text_a: str,
     text_b: str,
-    genre: Genre,
     audience: str,
     judge_config: JudgeConfig | None,
     *,
@@ -664,14 +763,14 @@ def _run_compare_evaluation(
     if progress_callback:
         progress_callback(0, total_steps, "Text_A / Text_B のローカル解析を実行中...")
 
-    ra = evaluate_document(text_a, doc_id="Text_A", genre=genre, audience=audience)
-    rb = evaluate_document(text_b, doc_id="Text_B", genre=genre, audience=audience)
+    ra = evaluate_document(text_a, doc_id="Text_A", audience=audience)
+    rb = evaluate_document(text_b, doc_id="Text_B", audience=audience)
     if judge_config is None:
         mp_local = None
         if check_meaning_preservation:
             if progress_callback:
                 progress_callback(2, total_steps, "yomiyasu_diff で推敲前後の意味保持を検査中...")
-            mp_local = evaluate_revision_meaning_preservation(text_a, text_b, genre=genre, config=None)
+            mp_local = evaluate_revision_meaning_preservation(text_a, text_b, config=None)
         if progress_callback:
             progress_callback(total_steps, total_steps, "ローカル比較が完了しました")
         return ra, rb, None, mp_local
@@ -706,7 +805,6 @@ def _run_compare_evaluation(
             text_a,
             text_b,
             judge_config,
-            genre=genre,
             audience=audience,
             parallel=True,
         )
@@ -720,7 +818,6 @@ def _run_compare_evaluation(
         res = evaluate_revision_meaning_preservation(
             text_a,
             text_b,
-            genre=genre,
             config=judge_config,
         )
         if progress_callback:
@@ -952,16 +1049,16 @@ def _create_judge_selector(label: str = "オプションLLM採点") -> dict[str,
                 _JUDGE_OPTIONS,
                 value="none",
                 label=label,
-            ).classes("w-64")
+            ).classes("w-72").props("outlined dense")
             model_sel = ui.select(
                 {},
                 value=None,
                 label="採点モデル（最新主要モデル）",
-            ).classes("w-96")
+            ).classes("w-96").props("outlined dense")
             custom_inp = ui.input(
                 label="カスタム採点モデルID",
                 placeholder="例: openai/gpt-6.1-terra / gemini-4-neon / gpt-6.2-sol",
-            ).classes("w-64")
+            ).classes("w-72").props("outlined dense clearable")
 
         endpoint_hint = ui.label("").classes("text-xs text-slate-500")
 
@@ -1051,7 +1148,7 @@ def _render_corpus_cards(container: ui.element, corpus: CorpusReport) -> None:
             with ui.card().classes("w-full p-4"):
                 with ui.row().classes("items-center justify-between w-full"):
                     ui.label(
-                        f"📄 {doc.doc_id}  （言語: {doc.language} / ジャンル: {doc.genre} / "
+                        f"📄 {doc.doc_id}  （言語: {doc.language} / "
                         f"{doc.char_count}字・{doc.sentence_count}文）"
                     ).classes("text-base font-bold")
 
@@ -1096,6 +1193,591 @@ def _render_corpus_cards(container: ui.element, corpus: CorpusReport) -> None:
                                     ui.label(f"💡 改善案: {f.suggestion}").classes("text-xs text-emerald-700")
 
 
+def _discover_benchmark_output_files(base_dir: Path | str = Path("results")) -> list[Path]:
+    """Find saved benchmark JSONL output files under `base_dir` (newest first)."""
+    root = Path(base_dir)
+    if not root.exists():
+        return []
+    found: list[tuple[int, float, Path]] = []
+    for p in root.rglob("*.jsonl"):
+        if p.name.endswith(".part") or p.name == "leaderboard.jsonl":
+            continue
+        try:
+            with p.open("r", encoding="utf-8") as fp:
+                first_line = ""
+                for line in fp:
+                    if line.strip():
+                        first_line = line
+                        break
+            if not first_line:
+                continue
+            obj = json.loads(first_line)
+            if not isinstance(obj, dict):
+                continue
+            if "text" not in obj or ("model" not in obj and "model_name" not in obj):
+                continue
+            priority = 0 if p.name == "latest_outputs.jsonl" else 1
+            found.append((priority, -p.stat().st_mtime, p))
+        except Exception:
+            continue
+    found.sort(key=lambda item: (item[0], item[1], str(item[2])))
+    return [item[2] for item in found]
+
+
+def _extract_doc_cell_payload(doc: DocumentReport, *, text_override: str | None = None) -> dict[str, Any]:
+    meta = doc.generation_meta or {}
+    model_label = str(meta.get("model_label") or doc.doc_id.split("/", 1)[0])
+    text_val = text_override if text_override is not None else str(meta.get("text") or "")
+    crit_dict: dict[str, dict[str, Any]] = {}
+    core_scores: list[float] = []
+    for cid, cs in doc.criteria.items():
+        crit_dict[cid] = {
+            "score": float(cs.score),
+            "grade": cs.grade,
+            "name": cs.name,
+            "summary": cs.summary,
+            "findings_count": cs.findings_count,
+        }
+        if cid in ("L1", "L2", "L3", "L4"):
+            core_scores.append(float(cs.score))
+    mean_score = round(sum(core_scores) / len(core_scores), 2) if core_scores else doc.mean_criterion_score
+    return {
+        "doc_id": doc.doc_id,
+        "model_label": model_label,
+        "provider": str(meta.get("provider") or ""),
+        "model": str(meta.get("model") or model_label),
+        "text": text_val,
+        "char_count": doc.char_count,
+        "sentence_count": doc.sentence_count,
+        "latency_ms": meta.get("latency_ms"),
+        "criteria": crit_dict,
+        "mean_score": mean_score,
+        "findings": [f.to_dict() for f in doc.findings],
+        "meaning_preservation": meta.get("meaning_preservation"),
+        "revision_delta": (meta.get("revision_baseline") or {}).get("delta"),
+    }
+
+
+def _build_side_by_side_data_from_corpus(
+    corpus: CorpusReport,
+    *,
+    source_label: str = "直近のベンチマーク実行",
+) -> dict[str, Any]:
+    """Group a CorpusReport into task × trial × model cells for side-by-side comparison."""
+    models: list[str] = []
+    tasks_map: dict[str, dict[str, Any]] = {}
+    cells: dict[tuple[str, int, str], dict[str, Any]] = {}
+
+    for doc in corpus.documents:
+        meta = doc.generation_meta or {}
+        model_label = str(meta.get("model_label") or doc.doc_id.split("/", 1)[0])
+        task_id = str(meta.get("task_id") or (doc.doc_id.split("/", 1)[1].split("#", 1)[0] if "/" in doc.doc_id else doc.doc_id))
+        trial = int(meta.get("trial") or 1)
+
+        if model_label not in models:
+            models.append(model_label)
+        if task_id not in tasks_map:
+            tasks_map[task_id] = {
+                "task_id": task_id,
+                "task_type": str(meta.get("task_type") or "generation"),
+                "prompt": str(meta.get("prompt") or ""),
+                "source_text": str(meta.get("source_text") or ""),
+                "trials": [],
+            }
+        t_entry = tasks_map[task_id]
+        if not t_entry["prompt"] and meta.get("prompt"):
+            t_entry["prompt"] = str(meta["prompt"])
+        if not t_entry["source_text"] and meta.get("source_text"):
+            t_entry["source_text"] = str(meta["source_text"])
+        if trial not in t_entry["trials"]:
+            t_entry["trials"].append(trial)
+
+        cells[(task_id, trial, model_label)] = _extract_doc_cell_payload(doc)
+
+    for t_entry in tasks_map.values():
+        t_entry["trials"].sort()
+
+    return {
+        "source_label": source_label,
+        "dataset_name": corpus.dataset_name or "",
+        "models": models,
+        "tasks": list(tasks_map.values()),
+        "cells": cells,
+        "model_summaries": dict(corpus.model_summaries or {}),
+    }
+
+
+def _load_side_by_side_data_from_jsonl(path: Path | str) -> dict[str, Any]:
+    """Load a saved benchmark JSONL output file, evaluate locally, and group for side-by-side comparison."""
+    p = Path(path)
+    rows: list[dict[str, Any]] = []
+    for line in p.read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            obj = json.loads(line)
+            if isinstance(obj, dict) and "text" in obj:
+                rows.append(obj)
+
+    if not rows:
+        return {
+            "source_label": str(p),
+            "dataset_name": "",
+            "models": [],
+            "tasks": [],
+            "cells": {},
+            "model_summaries": {},
+        }
+
+    dataset_name = str(rows[0].get("dataset") or "")
+    docs: list[DocumentReport] = []
+    per_model_docs: dict[str, list[DocumentReport]] = {}
+    per_model_texts: dict[str, list[str]] = {}
+    per_model_latencies: dict[str, list[int]] = {}
+
+    for idx, row in enumerate(rows, start=1):
+        model_label = str(row.get("model") or row.get("model_name") or f"Model_{idx}")
+        task_id = str(row.get("task_id") or f"task_{idx:02d}")
+        trial = int(row.get("trial") or 1)
+        doc_id = str(row.get("id") or f"{model_label}/{task_id}#t{trial}")
+        raw_text = str(row.get("text") or "")
+        audience = str(row.get("audience") or "")
+
+        doc = evaluate_document(
+            raw_text,
+            doc_id=doc_id,
+            audience=audience,
+        )
+        source_text = str(row.get("source_text") or "")
+        meta: dict[str, Any] = {
+            "model_label": model_label,
+            "provider": str(row.get("provider") or ""),
+            "model": str(row.get("model_name") or model_label),
+            "task_id": task_id,
+            "task_type": str(row.get("task_type") or ("revision" if source_text.strip() else "generation")),
+            "pair_group": str(row.get("pair_group") or ""),
+            "trial": trial,
+            "prompt": str(row.get("prompt") or ""),
+            "text": raw_text,
+            "latency_ms": row.get("latency_ms"),
+            "timestamp_utc": str(row.get("timestamp_utc") or ""),
+        }
+        if source_text.strip():
+            meta["source_text"] = source_text
+            base_rep = evaluate_document(source_text, doc_id=f"{doc_id}#source")
+            meta["meaning_preservation"] = evaluate_revision_meaning_preservation(
+                source_text,
+                raw_text,
+                config=None,
+            )
+            meta["revision_baseline"] = {
+                "source_scores": {k: v.score for k, v in base_rep.criteria.items()},
+                "delta": {
+                    k: round(doc.criteria[k].score - base_rep.criteria[k].score, 2)
+                    for k in doc.criteria
+                    if k in base_rep.criteria
+                },
+            }
+        doc.generation_meta = meta
+        docs.append(doc)
+        per_model_docs.setdefault(model_label, []).append(doc)
+        per_model_texts.setdefault(model_label, []).append(raw_text)
+        if row.get("latency_ms") is not None:
+            per_model_latencies.setdefault(model_label, []).append(int(row["latency_ms"]))
+
+    model_summaries: dict[str, dict[str, Any]] = {}
+    for m_lbl, m_docs in per_model_docs.items():
+        crit_means = compute_corpus_criterion_means(m_docs)
+        u4_val: float | None = None
+        if len(m_docs) >= 2:
+            u4_obj, _ = evaluate_homogenization(m_docs, per_model_texts[m_lbl])
+            u4_val = u4_obj.score
+        lats = per_model_latencies.get(m_lbl, [])
+        model_summaries[m_lbl] = {
+            "document_count": len(m_docs),
+            "mean_chars": round(statistics.mean(d.char_count for d in m_docs), 1) if m_docs else 0.0,
+            "mean_latency_ms": round(statistics.mean(lats)) if lats else 0,
+            "criterion_means": crit_means,
+            "u4_homogenization_score": u4_val,
+        }
+
+    corpus = CorpusReport(
+        documents=docs,
+        model_summaries=model_summaries,
+        dataset_name=dataset_name,
+    )
+    return _build_side_by_side_data_from_corpus(corpus, source_label=str(p))
+
+
+def _score_badge_color(score: float) -> str:
+    if score >= 1.5:
+        return "green"
+    if score >= 0.8:
+        return "orange"
+    return "red"
+
+
+def _render_side_by_side_viewer(
+    container: ui.element,
+    data: dict[str, Any],
+    *,
+    on_send_to_ab: Callable[[str, str, str, str], None] | None = None,
+) -> None:
+    """Render an interactive model-to-model side-by-side benchmark output comparison view."""
+    container.clear()
+    models: list[str] = list(data.get("models") or [])
+    tasks: list[dict[str, Any]] = list(data.get("tasks") or [])
+    cells: dict[tuple[str, int, str], dict[str, Any]] = data.get("cells") or {}
+    model_summaries: dict[str, dict[str, Any]] = data.get("model_summaries") or {}
+    ds_name = str(data.get("dataset_name") or "")
+
+    with container:
+        if not models or not tasks:
+            ui.label("表示できるベンチマーク出力がありません。").classes("text-sm text-slate-500 py-4")
+            return
+
+        # 1. Model Summary Comparison Table
+        if model_summaries:
+            summary_rows: list[dict[str, Any]] = []
+            for m_lbl in models:
+                info = model_summaries.get(m_lbl) or {}
+                c_means = info.get("criterion_means") or {}
+                core_vals = [float(c_means[k]) for k in ("L1", "L2", "L3", "L4") if k in c_means]
+                avg_val = round(sum(core_vals) / len(core_vals), 2) if core_vals else None
+                u4_v = info.get("u4_homogenization_score")
+                lat_v = int(info.get("mean_latency_ms") or 0)
+                summary_rows.append(
+                    {
+                        "model": m_lbl,
+                        "count": info.get("document_count", 0),
+                        "L1": f"{float(c_means['L1']):.2f}" if "L1" in c_means else "-",
+                        "L2": f"{float(c_means['L2']):.2f}" if "L2" in c_means else "-",
+                        "L3": f"{float(c_means['L3']):.2f}" if "L3" in c_means else "-",
+                        "L4": f"{float(c_means['L4']):.2f}" if "L4" in c_means else "-",
+                        "avg": f"{avg_val:.2f}" if avg_val is not None else "-",
+                        "U4": f"{float(u4_v):.2f}" if u4_v is not None else "-",
+                        "chars": f"{float(info.get('mean_chars') or 0):.0f}",
+                        "latency": f"{lat_v:,} ms" if lat_v > 0 else "-",
+                    }
+                )
+            with ui.card().classes("w-full p-3 border border-slate-300 shadow-none bg-white"):
+                with ui.row().classes("w-full items-center justify-between flex-wrap gap-2 mb-2"):
+                    title_ds = f"（データセット: {ds_name}）" if ds_name else ""
+                    ui.label(f"📊 モデル別スコア比較サマリー{title_ds}").classes("text-sm font-bold text-slate-800")
+                    ui.label("各軸 0.00〜2.00（高いほど読みやすい）").classes("text-xs text-slate-500")
+                ui.table(
+                    columns=[
+                        {"name": "model", "label": "モデル", "field": "model", "align": "left", "sortable": True},
+                        {"name": "count", "label": "件数", "field": "count", "align": "right"},
+                        {"name": "L1", "label": "L1 語句", "field": "L1", "align": "right", "sortable": True},
+                        {"name": "L2", "label": "L2 構文", "field": "L2", "align": "right", "sortable": True},
+                        {"name": "L3", "label": "L3 流れ", "field": "L3", "align": "right", "sortable": True},
+                        {"name": "L4", "label": "L4 簡潔", "field": "L4", "align": "right", "sortable": True},
+                        {"name": "avg", "label": "L1-L4平均", "field": "avg", "align": "right", "sortable": True},
+                        {"name": "U4", "label": "U4 多様性", "field": "U4", "align": "right", "sortable": True},
+                        {"name": "chars", "label": "平均字数", "field": "chars", "align": "right"},
+                        {"name": "latency", "label": "平均応答", "field": "latency", "align": "right"},
+                    ],
+                    rows=summary_rows,
+                    row_key="model",
+                ).classes("w-full").props("dense flat bordered")
+
+        # 2. Interactive Controls for Side-by-Side Comparison
+        task_ids = [t["task_id"] for t in tasks]
+        task_by_id = {t["task_id"]: t for t in tasks}
+        task_options = {
+            t["task_id"]: f"[{idx + 1}/{len(tasks)}] {t['task_id']}"
+            for idx, t in enumerate(tasks)
+        }
+        all_trials = sorted({tr for t in tasks for tr in t["trials"]}) or [1]
+
+        view_state: dict[str, Any] = {
+            "task_id": task_ids[0],
+            "show_all_tasks": False,
+            "trial": all_trials[0],
+            "visible_models": list(models),
+            "render_mode": "markdown",  # "markdown" or "plain"
+            "fixed_height": True,
+        }
+
+        with ui.card().classes("w-full p-3 border border-slate-300 shadow-none bg-slate-50"):
+            with ui.row().classes("w-full items-center justify-between flex-wrap gap-3"):
+                with ui.row().classes("items-center gap-2 flex-wrap"):
+                    prev_btn = ui.button("◀ 前へ").props("outline dense size=sm color=primary")
+                    task_sel = ui.select(
+                        task_options,
+                        value=task_ids[0],
+                        label="表示する課題",
+                    ).classes("w-80").props("outlined dense")
+                    next_btn = ui.button("次へ ▶").props("outline dense size=sm color=primary")
+                    show_all_sw = ui.switch("全課題を一覧表示", value=False)
+
+                with ui.row().classes("items-center gap-3 flex-wrap"):
+                    trial_sel: Any = None
+                    if len(all_trials) > 1:
+                        trial_sel = ui.select(
+                            {tr: f"Trial #{tr}" for tr in all_trials},
+                            value=all_trials[0],
+                            label="反復回",
+                        ).classes("w-32").props("outlined dense")
+                    mode_toggle = ui.toggle(
+                        {"markdown": "Markdown表示", "plain": "プレーンテキスト"},
+                        value="markdown",
+                    ).props("dense no-caps outline color=primary")
+                    height_sw = ui.switch("高さ揃え(スクロール)", value=True)
+
+            with ui.row().classes("w-full items-center gap-2 flex-wrap mt-2 pt-2 border-t border-slate-200"):
+                ui.label("横並び表示するモデル:").classes("text-xs font-bold text-slate-700")
+                model_cbs: dict[str, Any] = {}
+                for m_lbl in models:
+                    cb = ui.checkbox(m_lbl, value=True).props("dense")
+                    model_cbs[m_lbl] = cb
+                select_all_models_btn = ui.button("すべて選択").props("flat dense size=sm color=primary")
+
+        columns_host = ui.column().classes("w-full gap-5")
+
+        def _render_task_block(task_entry: dict[str, Any], trial_val: int, active_models: list[str]) -> None:
+            t_id = task_entry["task_id"]
+            prompt_txt = task_entry.get("prompt") or ""
+            source_txt = task_entry.get("source_text") or ""
+            kind_lbl = "推敲課題" if task_entry.get("task_type") == "revision" else "生成課題"
+
+            with ui.card().classes("w-full p-4 border border-slate-300 shadow-none bg-white"):
+                # Task header + Prompt box
+                with ui.row().classes("w-full items-center justify-between flex-wrap gap-2 mb-2"):
+                    with ui.row().classes("items-center gap-2 flex-wrap"):
+                        ui.label(f"📌 課題: {t_id}").classes("text-base font-bold text-slate-900")
+                        ui.badge(kind_lbl, color="indigo").props("dense outline")
+                        if len(all_trials) > 1:
+                            ui.badge(f"Trial #{trial_val}", color="teal").props("dense")
+
+                    # Quick send-to-AB button when 2+ models are visible
+                    if on_send_to_ab is not None and len(active_models) >= 2:
+                        m_a, m_b = active_models[0], active_models[1]
+                        c_a = cells.get((t_id, trial_val, m_a))
+                        c_b = cells.get((t_id, trial_val, m_b))
+                        if c_a and c_b and c_a.get("text") and c_b.get("text"):
+                            ui.button(
+                                f"⚖️ {m_a} vs {m_b} をA/B比較へ送る",
+                                on_click=lambda _=None, ta=c_a["text"], tb=c_b["text"], la=m_a, lb=m_b: on_send_to_ab(
+                                    ta, tb, la, lb
+                                ),
+                            ).props("outline dense size=sm color=indigo")
+
+                if prompt_txt:
+                    with ui.element("div").classes("w-full aislop-prompt-box mb-3"):
+                        ui.label("プロンプト").classes("text-xs font-bold text-slate-600 mb-1")
+                        ui.html(
+                            f"<pre class='aislop-plain-text text-xs text-slate-800'>{_escape_html(prompt_txt)}</pre>",
+                            sanitize=False,
+                        )
+                if source_txt:
+                    with ui.expansion("📄 推敲前の原文 (source_text)", value=False).classes(
+                        "w-full bg-amber-50/70 border border-amber-300 rounded-lg mb-3"
+                    ):
+                        ui.html(
+                            f"<pre class='aislop-plain-text text-xs text-slate-800'>{_escape_html(source_txt)}</pre>",
+                            sanitize=False,
+                        )
+
+                # Compute best score per axis across active models for visual comparison cues
+                best_per_axis: dict[str, float] = {}
+                for axis in ("L1", "L2", "L3", "L4"):
+                    axis_scores = [
+                        cells[(t_id, trial_val, m)]["criteria"][axis]["score"]
+                        for m in active_models
+                        if (t_id, trial_val, m) in cells and axis in cells[(t_id, trial_val, m)]["criteria"]
+                    ]
+                    if len(axis_scores) >= 2 and max(axis_scores) > min(axis_scores):
+                        best_per_axis[axis] = max(axis_scores)
+
+                # Horizontal Side-by-Side Columns
+                n_models = len(active_models)
+                if n_models <= 1:
+                    col_container_cls = "w-full grid grid-cols-1 gap-4"
+                    card_width_cls = "w-full"
+                elif n_models == 2:
+                    col_container_cls = "w-full grid grid-cols-1 lg:grid-cols-2 gap-4 items-start"
+                    card_width_cls = "w-full min-w-0"
+                elif n_models == 3:
+                    col_container_cls = "w-full grid grid-cols-1 lg:grid-cols-3 gap-4 items-start"
+                    card_width_cls = "w-full min-w-0"
+                else:
+                    col_container_cls = "w-full flex flex-nowrap gap-4 overflow-x-auto pb-2 items-start"
+                    card_width_cls = "min-w-[370px] max-w-[460px] flex-1 shrink-0"
+
+                with ui.element("div").classes(col_container_cls):
+                    for m_lbl in active_models:
+                        cell = cells.get((t_id, trial_val, m_lbl))
+                        with ui.element("div").classes(f"{card_width_cls} aislop-output-card p-3 flex flex-col gap-2"):
+                            if cell is None:
+                                ui.label(m_lbl).classes("text-sm font-bold text-slate-800")
+                                ui.label("（この課題・反復回の出力はありません）").classes("text-xs text-slate-500 py-4")
+                                continue
+
+                            # Model Header Row
+                            mean_sc = float(cell["mean_score"])
+                            with ui.row().classes("w-full items-center justify-between gap-2 pb-2 border-b border-slate-200"):
+                                with ui.column().classes("gap-0 min-w-0 flex-1"):
+                                    ui.label(m_lbl).classes("text-sm font-bold text-slate-900 break-all")
+                                    meta_bits = [f"{cell['char_count']}字", f"{cell['sentence_count']}文"]
+                                    if cell.get("latency_ms"):
+                                        meta_bits.append(f"{int(cell['latency_ms']):,}ms")
+                                    ui.label(" ・ ".join(meta_bits)).classes("text-[11px] font-mono text-slate-500")
+                                with ui.row().classes("items-center gap-1.5 shrink-0"):
+                                    ui.badge(f"平均 {mean_sc:.2f}", color=_score_badge_color(mean_sc)).props("dense")
+                                    if cell.get("text"):
+                                        ui.button(
+                                            icon="content_copy",
+                                            on_click=lambda _=None, txt=cell["text"], ml=m_lbl: (
+                                                ui.run_javascript(f"navigator.clipboard.writeText({json.dumps(txt)})"),
+                                                ui.notify(f"{ml} の出力をコピーしました", type="positive"),
+                                            ),
+                                        ).props("flat round dense size=sm color=grey-7").tooltip("出力テキストをコピー")
+
+                            # L1-L4 Score Chips
+                            with ui.row().classes("w-full gap-1.5 flex-wrap"):
+                                for cid in ("L1", "L2", "L3", "L4"):
+                                    c_info = cell["criteria"].get(cid)
+                                    if not c_info:
+                                        continue
+                                    sc = float(c_info["score"])
+                                    is_best = cid in best_per_axis and abs(sc - best_per_axis[cid]) < 1e-6
+                                    star = " ★" if is_best else ""
+                                    b_col = _score_badge_color(sc)
+                                    ui.badge(f"{cid} {sc:.2f}{star}", color=b_col).props(
+                                        "dense" if is_best else "dense outline"
+                                    ).tooltip(f"{c_info['name']}: {c_info['summary']}")
+
+                            # Revision meaning-preservation badge if applicable
+                            mp = cell.get("meaning_preservation")
+                            if mp:
+                                mp_ok = bool(mp.get("passed"))
+                                ui.badge(
+                                    "意味保持: 合格" if mp_ok else "意味保持: 要確認",
+                                    color="green" if mp_ok else "red",
+                                ).props("dense outline")
+
+                            # Output Text Frame
+                            out_txt = cell.get("text") or ""
+                            scroll_cls = "max-h-[540px] overflow-y-auto" if view_state["fixed_height"] else ""
+                            with ui.element("div").classes(f"w-full aislop-output-body {scroll_cls}"):
+                                if not out_txt:
+                                    ui.label("（本文テキストが記録されていません）").classes("text-xs text-slate-400")
+                                elif view_state["render_mode"] == "markdown":
+                                    ui.markdown(out_txt).classes("text-sm leading-relaxed break-words")
+                                else:
+                                    ui.html(
+                                        f"<pre class='aislop-plain-text'>{_escape_html(out_txt)}</pre>",
+                                        sanitize=False,
+                                    )
+
+                            # Collapsible Findings for this model output
+                            findings = cell.get("findings") or []
+                            if findings:
+                                with ui.expansion(
+                                    f"🔍 読みづらさ候補 ({len(findings)}件)",
+                                    value=False,
+                                ).classes("w-full bg-slate-50 border border-slate-200 rounded-lg text-xs"):
+                                    for f in findings[:12]:
+                                        sev = f.get("severity", "warning")
+                                        f_col = "red" if sev == "high" else ("orange" if sev == "warning" else "blue")
+                                        with ui.row().classes("w-full items-start gap-1.5 py-1 border-b border-slate-200/70"):
+                                            ui.badge(f"{f.get('criterion_id', '')} L{f.get('line', 1)}", color=f_col).props("dense")
+                                            with ui.column().classes("gap-0 flex-1 min-w-0"):
+                                                ui.label(f"{f.get('label', '')} — 「{f.get('excerpt', '')}」").classes(
+                                                    "text-xs font-medium text-slate-800 break-words"
+                                                )
+                                                if f.get("message"):
+                                                    ui.label(str(f["message"])).classes("text-[11px] text-slate-600")
+                            else:
+                                ui.label("✅ 読みづらさ候補の検出なし").classes("text-xs text-emerald-700 px-1")
+
+        def _refresh_columns() -> None:
+            columns_host.clear()
+            active_models = [m for m in models if model_cbs[m].value]
+            view_state["visible_models"] = active_models
+            with columns_host:
+                if not active_models:
+                    ui.label("表示するモデルを1つ以上チェックしてください。").classes("text-sm text-amber-700 py-4")
+                    return
+                if view_state["show_all_tasks"]:
+                    for t_entry in tasks:
+                        tr_use = view_state["trial"] if view_state["trial"] in t_entry["trials"] else t_entry["trials"][0]
+                        _render_task_block(t_entry, tr_use, active_models)
+                else:
+                    t_entry = task_by_id.get(view_state["task_id"], tasks[0])
+                    tr_use = view_state["trial"] if view_state["trial"] in t_entry["trials"] else t_entry["trials"][0]
+                    _render_task_block(t_entry, tr_use, active_models)
+
+            cur_idx = task_ids.index(view_state["task_id"]) if view_state["task_id"] in task_ids else 0
+            prev_btn.set_enabled(not view_state["show_all_tasks"] and cur_idx > 0)
+            next_btn.set_enabled(not view_state["show_all_tasks"] and cur_idx < len(task_ids) - 1)
+            task_sel.set_enabled(not view_state["show_all_tasks"])
+
+        def _step_task(delta: int) -> None:
+            cur_idx = task_ids.index(view_state["task_id"]) if view_state["task_id"] in task_ids else 0
+            nxt = max(0, min(len(task_ids) - 1, cur_idx + delta))
+            view_state["task_id"] = task_ids[nxt]
+            task_sel.value = task_ids[nxt]
+            _refresh_columns()
+
+        prev_btn.on_click(lambda: _step_task(-1))
+        next_btn.on_click(lambda: _step_task(1))
+
+        def _on_task_change(e: Any) -> None:
+            if e.value and e.value in task_by_id:
+                view_state["task_id"] = e.value
+                _refresh_columns()
+
+        task_sel.on_value_change(_on_task_change)
+
+        def _on_show_all_change(e: Any) -> None:
+            view_state["show_all_tasks"] = bool(e.value)
+            _refresh_columns()
+
+        show_all_sw.on_value_change(_on_show_all_change)
+
+        if trial_sel is not None:
+            def _on_trial_change(e: Any) -> None:
+                if e.value is not None:
+                    view_state["trial"] = int(e.value)
+                    _refresh_columns()
+
+            trial_sel.on_value_change(_on_trial_change)
+
+        def _on_mode_change(e: Any) -> None:
+            if e.value in ("markdown", "plain"):
+                view_state["render_mode"] = e.value
+                _refresh_columns()
+
+        mode_toggle.on_value_change(_on_mode_change)
+
+        def _on_height_change(e: Any) -> None:
+            view_state["fixed_height"] = bool(e.value)
+            _refresh_columns()
+
+        height_sw.on_value_change(_on_height_change)
+
+        for cb in model_cbs.values():
+            cb.on_value_change(lambda _: _refresh_columns())
+
+        def _select_all_models() -> None:
+            for cb in model_cbs.values():
+                cb.value = True
+            _refresh_columns()
+
+        select_all_models_btn.on_click(_select_all_models)
+
+        _refresh_columns()
+
+
+def _escape_html(text: str) -> str:
+    return (
+        text.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+    )
+
+
 def create_web_app(leaderboard_path: str | Path = DEFAULT_LEADERBOARD_PATH) -> None:
     """Register NiceGUI routes on the global NiceGUI app."""
     lb_store = LeaderboardStore(leaderboard_path)
@@ -1103,6 +1785,7 @@ def create_web_app(leaderboard_path: str | Path = DEFAULT_LEADERBOARD_PATH) -> N
     @ui.page("/")
     def index_page() -> None:
         ui.page_title("aislop-eval | 日本語ネイティブ読みやすさ評価ダッシュボード")
+        ui.add_head_html(_GLOBAL_UI_STYLE_HTML)
 
         with ui.header().classes("bg-slate-900 text-white items-center justify-between px-6 py-3"):
             with ui.row().classes("items-center gap-3"):
@@ -1110,20 +1793,23 @@ def create_web_app(leaderboard_path: str | Path = DEFAULT_LEADERBOARD_PATH) -> N
                 ui.badge("コア4軸 L1–L4（リズム・言葉遣い対応）", color="indigo")
             ui.label("文法は正しいのに『わかりづらい・よみづらい』ビジネス／技術文書を測る評価基盤").classes("text-xs text-slate-300")
 
-        with ui.tabs().classes("w-full bg-slate-100 px-4") as tabs:
+        with ui.tabs().classes("w-full bg-white border-b border-slate-300 px-4") as tabs:
             tab_check = ui.tab("check", label="📝 テキスト診断")
             tab_compare = ui.tab("compare", label="⚖️ A/B 比較")
             tab_run = ui.tab("run", label="🚀 モデル生成＆ベンチ")
+            tab_outputs = ui.tab("outputs", label="📊 出力横並び比較")
             tab_lb = ui.tab("leaderboard", label="🏆 リーダーボード")
             tab_ds = ui.tab("datasets", label="📚 評価データセット")
 
-        with ui.tab_panels(tabs, value=tab_check).classes("w-full max-w-6xl mx-auto p-4"):
+        latest_bench_sbs_state: dict[str, Any] = {"data": None, "sync_outputs_tab": None}
+
+        with ui.tab_panels(tabs, value=tab_check).classes("w-full max-w-[1440px] mx-auto p-4"):
             # ==============================================================
             # Tab 1: Quick Check (Single or Multiple Texts)
             # ==============================================================
             with ui.tab_panel(tab_check):
                 ui.label("単一または複数のテキストを診断（`---` 行で区切ると複数出力の『金太郎飴感 U4』も同時計測）").classes(
-                    "text-sm text-gray-600 mb-2"
+                    "text-sm text-slate-600 mb-2"
                 )
                 check_input = ui.textarea(
                     label="評価対象テキスト",
@@ -1144,10 +1830,6 @@ def create_web_app(leaderboard_path: str | Path = DEFAULT_LEADERBOARD_PATH) -> N
                         "クリア",
                         on_click=lambda: setattr(check_input, "value", ""),
                     ).props("flat size=sm")
-
-                with ui.row().classes("w-full gap-4 items-end my-2"):
-                    c_genre = ui.select(_GENRE_OPTIONS, value="business", label="想定ジャンル").classes("w-64")
-                    c_aud = ui.input(label="想定する相手・場面（任意メモ）", placeholder="例: 経営層向け稟議 / 取引先への連絡").classes("w-64")
 
                 c_judge_ctrl = _create_judge_selector("オプションLLM採点")
 
@@ -1238,8 +1920,7 @@ def create_web_app(leaderboard_path: str | Path = DEFAULT_LEADERBOARD_PATH) -> N
                         corpus = await asyncio.to_thread(
                             _evaluate_multi_text,
                             check_input.value,
-                            c_genre.value,
-                            c_aud.value,
+                            "",
                             c_judge_ctrl["provider_select"].value,
                             "",
                             j_cfg,
@@ -1275,15 +1956,13 @@ def create_web_app(leaderboard_path: str | Path = DEFAULT_LEADERBOARD_PATH) -> N
             # ==============================================================
             with ui.tab_panel(tab_compare):
                 ui.label("2つの文章（モデルA vs B、または推敲前 vs 推敲後）を読みやすさコア4軸（L1〜L4）で横並び比較します。").classes(
-                    "text-sm text-gray-600 mb-2"
+                    "text-sm text-slate-600 mb-2"
                 )
                 with ui.grid(columns=2).classes("w-full gap-4"):
-                    cmp_a = ui.textarea(label="テキスト A（例：推敲前 / モデルA）", value=_SAMPLE_SLOP_JA).props("rows=8 outlined")
-                    cmp_b = ui.textarea(label="テキスト B（例：推敲後 / モデルB）", value=_SAMPLE_NATURAL_JA).props("rows=8 outlined")
+                    cmp_a = ui.textarea(label="テキスト A（例：推敲前 / モデルA）", value=_SAMPLE_SLOP_JA).classes("w-full").props("rows=8 outlined")
+                    cmp_b = ui.textarea(label="テキスト B（例：推敲後 / モデルB）", value=_SAMPLE_NATURAL_JA).classes("w-full").props("rows=8 outlined")
 
-                with ui.row().classes("w-full gap-4 items-end my-2 flex-wrap"):
-                    cmp_genre = ui.select(_GENRE_OPTIONS, value="business", label="想定ジャンル").classes("w-64")
-                    cmp_aud = ui.input(label="想定読者・場面（任意メモ）", placeholder="例: 取引先担当者 / 社内関係者").classes("w-64")
+                with ui.row().classes("w-full gap-4 items-center my-2 flex-wrap"):
                     cmp_revision = ui.checkbox("推敲前後比較（yomiyasu_diff 意味保持チェックを実行）", value=False)
 
                 cmp_judge_ctrl = _create_judge_selector("順序入替LLMペア判定")
@@ -1291,18 +1970,19 @@ def create_web_app(leaderboard_path: str | Path = DEFAULT_LEADERBOARD_PATH) -> N
                 cmp_tracker = _SimpleTaskTracker()
                 cmp_run_guard = {"active": False}
 
+                def _download_blind_sheet() -> None:
+                    ui.download(
+                        generate_blind_human_sheet(
+                            [("Text_A", cmp_a.value), ("Text_B", cmp_b.value)],
+                        )[0].encode("utf-8"),
+                        "blind_eval_sheet.md",
+                    )
+
                 with ui.row().classes("gap-3 my-2 items-center"):
                     cmp_run_btn = ui.button("A vs B を比較する", color="primary")
                     ui.button(
                         "ブラインド人間採点シートをDL",
-                        on_click=lambda: ui.download(
-                            generate_blind_human_sheet(
-                                [("Text_A", cmp_a.value), ("Text_B", cmp_b.value)],
-                                genre=cmp_genre.value,
-                                audience=cmp_aud.value,
-                            )[0].encode("utf-8"),
-                            "blind_eval_sheet.md",
-                        ),
+                        on_click=_download_blind_sheet,
                     ).props("outline")
 
                 cmp_status_card = ui.card().classes(
@@ -1374,14 +2054,17 @@ def create_web_app(leaderboard_path: str | Path = DEFAULT_LEADERBOARD_PATH) -> N
                             _run_compare_evaluation,
                             cmp_a.value,
                             cmp_b.value,
-                            cmp_genre.value,
-                            cmp_aud.value,
+                            "",
                             jcfg,
                             check_meaning_preservation=bool(cmp_revision.value),
                             progress_callback=cmp_tracker.update,
                         )
                         cmp_box.clear()
                         with cmp_box:
+                            ui.label(
+                                f"Text_A: {ra.char_count}字・{ra.sentence_count}文 ／ "
+                                f"Text_B: {rb.char_count}字・{rb.sentence_count}文"
+                            ).classes("text-xs text-slate-600")
                             if mp:
                                 mp_bg = "bg-emerald-50 border-emerald-300" if mp.get("passed") else "bg-rose-50 border-rose-300"
                                 mp_badge_col = "green" if mp.get("passed") else "red"
@@ -1452,6 +2135,12 @@ def create_web_app(leaderboard_path: str | Path = DEFAULT_LEADERBOARD_PATH) -> N
                         cmp_run_guard["active"] = False
 
                 cmp_run_btn.on_click(on_run_compare)
+
+                def _send_pair_to_ab(text_a: str, text_b: str, label_a: str, label_b: str) -> None:
+                    cmp_a.value = text_a
+                    cmp_b.value = text_b
+                    tabs.value = tab_compare
+                    ui.notify(f"A/B比較へセットしました: A={label_a} / B={label_b}", type="positive")
 
             # ==============================================================
             # Tab 3: Generate & Benchmark Models via API
@@ -1672,15 +2361,15 @@ def create_web_app(leaderboard_path: str | Path = DEFAULT_LEADERBOARD_PATH) -> N
                 with ui.row().classes("w-full gap-4 items-end flex-wrap"):
                     ds_choices = {k: f"{k} ({v['count']}問)" for k, v in DATASET_CATALOG.items()}
                     ds_choices["custom_prompt"] = "単発カスタムプロンプト"
-                    r_dataset = ui.select(ds_choices, value="ja-biz-quick-6", label="評価データセット").classes("w-64")
-                    r_trials = ui.number(label="反復回数 (trials)", value=1, min=1, max=5, precision=0).classes("w-36")
+                    r_dataset = ui.select(ds_choices, value="ja-biz-quick-6", label="評価データセット").classes("w-72").props("outlined dense")
+                    r_trials = ui.number(label="反復回数 (trials)", value=1, min=1, max=5, precision=0).classes("w-36").props("outlined dense")
                     r_max_workers = ui.number(
                         label="並列実行数 (max_workers)",
                         value=DEFAULT_MAX_WORKERS,
                         min=1,
                         max=16,
                         precision=0,
-                    ).classes("w-44")
+                    ).classes("w-48").props("outlined dense")
                     r_record_lb = ui.checkbox("結果をリーダーボードに保存する", value=True)
 
                 ui.label(
@@ -2020,9 +2709,34 @@ def create_web_app(leaderboard_path: str | Path = DEFAULT_LEADERBOARD_PATH) -> N
                         bench_tracker.finish_done(
                             f"完了: {len(corpus.documents)}件を生成・評価しました（results/latest_outputs.jsonl に保存済み）"
                         )
+                        sbs_data = _build_side_by_side_data_from_corpus(
+                            corpus,
+                            source_label=f"直近のベンチマーク実行 ({ds_name})",
+                        )
+                        latest_bench_sbs_state["data"] = sbs_data
                         r_out_box.clear()
                         with r_out_box:
-                            ui.markdown(render_markdown_report(corpus))
+                            r_sbs_box = ui.column().classes("w-full gap-4")
+                            _render_side_by_side_viewer(
+                                r_sbs_box,
+                                sbs_data,
+                                on_send_to_ab=_send_pair_to_ab,
+                            )
+                            md_text = render_markdown_report(corpus)
+                            with ui.expansion("📄 詳細Markdownレポート（クリックして展開 / ダウンロード）", value=False).classes(
+                                "w-full bg-slate-50 border border-slate-300 rounded-lg"
+                            ):
+                                with ui.row().classes("w-full justify-end mb-2"):
+                                    ui.button(
+                                        "MarkdownレポートをDL",
+                                        on_click=lambda _=None, md=md_text: ui.download(
+                                            md.encode("utf-8"),
+                                            f"benchmark_{ds_name}_report.md",
+                                        ),
+                                    ).props("outline size=sm color=primary")
+                                ui.markdown(md_text)
+                        if callable(latest_bench_sbs_state.get("sync_outputs_tab")):
+                            latest_bench_sbs_state["sync_outputs_tab"](select_latest=True)
                         refresh_leaderboard_view()
                         ui.notify("ベンチマーク評価が完了しました", type="positive")
                     except BenchmarkCancelledError as exc:
@@ -2045,6 +2759,158 @@ def create_web_app(leaderboard_path: str | Path = DEFAULT_LEADERBOARD_PATH) -> N
                 cancel_bench_btn.on_click(on_cancel_bench)
 
             # ==============================================================
+            # Tab 3.5: Side-by-Side Benchmark Outputs Viewer
+            # ==============================================================
+            with ui.tab_panel(tab_outputs):
+                ui.label(
+                    "ベンチマークで生成された各モデルの出力を、同じ課題ごとに横並びで比較できます。"
+                    "（直近の実行結果や `results/` に保存された JSONL 出力ファイルを自動で読み込みます）"
+                ).classes("text-sm text-slate-600 mb-3")
+
+                sbs_file_cache: dict[tuple[str, float], dict[str, Any]] = {}
+                sbs_options_map: dict[str, str] = {}
+
+                def _build_output_source_options() -> dict[str, str]:
+                    opts: dict[str, str] = {}
+                    if latest_bench_sbs_state.get("data") is not None:
+                        lbl = latest_bench_sbs_state["data"].get("source_label") or "直近のベンチマーク実行"
+                        opts["__latest_session__"] = f"★ {lbl}"
+                    for fp in _discover_benchmark_output_files(Path("results")):
+                        rel = fp.as_posix()
+                        try:
+                            dt = datetime.fromtimestamp(fp.stat().st_mtime).strftime("%m/%d %H:%M")
+                        except Exception:
+                            dt = ""
+                        opts[rel] = f"{rel} ({dt})" if dt else rel
+                    return opts
+
+                sbs_options_map = _build_output_source_options()
+                initial_src = next(iter(sbs_options_map.keys()), None)
+
+                with ui.row().classes("w-full items-end gap-3 flex-wrap mb-3"):
+                    sbs_source_sel = ui.select(
+                        sbs_options_map,
+                        value=initial_src,
+                        label="比較するベンチマーク出力ファイル",
+                    ).classes("w-96").props("outlined dense")
+                    sbs_rescan_btn = ui.button("🔄 ファイル一覧を更新").props("outline dense size=sm")
+                    sbs_custom_path = ui.input(
+                        label="任意のJSONLファイルパスを指定（任意）",
+                        placeholder="例: results/latest_outputs.jsonl",
+                    ).classes("flex-1 min-w-64").props("outlined dense clearable")
+                    sbs_load_custom_btn = ui.button("読み込む", color="primary").props("outline dense size=sm")
+
+                sbs_status_lbl = ui.label("").classes("text-xs text-slate-500 mb-2")
+                sbs_viewer_box = ui.column().classes("w-full gap-4")
+
+                async def _load_and_render_sbs_source(source_key: str | None) -> None:
+                    if not source_key:
+                        sbs_viewer_box.clear()
+                        with sbs_viewer_box:
+                            ui.label(
+                                "まだベンチマーク出力ファイルがありません。『🚀 モデル生成＆ベンチ』タブを実行するか、"
+                                "`results/` 配下の JSONL ファイルを指定してください。"
+                            ).classes("text-sm text-slate-500 py-4")
+                        sbs_status_lbl.text = ""
+                        return
+
+                    if source_key == "__latest_session__" and latest_bench_sbs_state.get("data") is not None:
+                        data = latest_bench_sbs_state["data"]
+                        sbs_status_lbl.text = (
+                            f"表示中: {data.get('source_label', '直近の実行')} ｜ "
+                            f"{len(data.get('models', []))}モデル × {len(data.get('tasks', []))}課題"
+                        )
+                        _render_side_by_side_viewer(
+                            sbs_viewer_box,
+                            data,
+                            on_send_to_ab=_send_pair_to_ab,
+                        )
+                        return
+
+                    p = Path(source_key)
+                    if not p.exists():
+                        ui.notify(f"ファイルが見つかりません: {source_key}", type="negative")
+                        return
+
+                    mtime = p.stat().st_mtime
+                    cache_key = (str(p.resolve()), mtime)
+                    if cache_key in sbs_file_cache:
+                        data = sbs_file_cache[cache_key]
+                    else:
+                        sbs_status_lbl.text = f"読み込み・ローカル解析中: {source_key} ..."
+                        try:
+                            data = await asyncio.to_thread(_load_side_by_side_data_from_jsonl, p)
+                            sbs_file_cache[cache_key] = data
+                        except Exception as exc:
+                            sbs_status_lbl.text = f"読み込みエラー: {exc}"
+                            ui.notify(f"JSONL読み込みエラー: {exc}", type="negative")
+                            return
+
+                    sbs_status_lbl.text = (
+                        f"表示中: {source_key} ｜ "
+                        f"{len(data.get('models', []))}モデル × {len(data.get('tasks', []))}課題"
+                    )
+                    _render_side_by_side_viewer(
+                        sbs_viewer_box,
+                        data,
+                        on_send_to_ab=_send_pair_to_ab,
+                    )
+
+                def _sync_outputs_tab(*, select_latest: bool = False) -> None:
+                    new_opts = _build_output_source_options()
+                    cur_val = "__latest_session__" if (select_latest and "__latest_session__" in new_opts) else sbs_source_sel.value
+                    if cur_val not in new_opts:
+                        cur_val = next(iter(new_opts.keys()), None)
+                    sbs_source_sel.set_options(new_opts, value=cur_val)
+                    if select_latest and "__latest_session__" in new_opts:
+                        data = latest_bench_sbs_state.get("data")
+                        if data is not None:
+                            sbs_status_lbl.text = (
+                                f"表示中: {data.get('source_label', '直近の実行')} ｜ "
+                                f"{len(data.get('models', []))}モデル × {len(data.get('tasks', []))}課題"
+                            )
+                            _render_side_by_side_viewer(
+                                sbs_viewer_box,
+                                data,
+                                on_send_to_ab=_send_pair_to_ab,
+                            )
+
+                latest_bench_sbs_state["sync_outputs_tab"] = _sync_outputs_tab
+
+                async def _on_sbs_source_change(e: Any) -> None:
+                    await _load_and_render_sbs_source(e.value)
+
+                async def _on_sbs_rescan() -> None:
+                    _sync_outputs_tab(select_latest=False)
+                    await _load_and_render_sbs_source(sbs_source_sel.value)
+                    ui.notify("出力ファイル一覧を更新しました", type="info")
+
+                sbs_source_sel.on_value_change(_on_sbs_source_change)
+                sbs_rescan_btn.on_click(_on_sbs_rescan)
+
+                async def _on_load_custom_sbs() -> None:
+                    raw_path = (sbs_custom_path.value or "").strip()
+                    if not raw_path:
+                        ui.notify("JSONLファイルパスを入力してください", type="warning")
+                        return
+                    await _load_and_render_sbs_source(raw_path)
+
+                sbs_load_custom_btn.on_click(_on_load_custom_sbs)
+
+                # Load initial file lazily once client connects (non-blocking page load)
+                if initial_src is not None:
+                    async def _load_initial_sbs() -> None:
+                        await _load_and_render_sbs_source(initial_src)
+
+                    ui.timer(0.1, _load_initial_sbs, once=True)
+                else:
+                    with sbs_viewer_box:
+                        ui.label(
+                            "まだベンチマーク出力ファイルがありません。『🚀 モデル生成＆ベンチ』タブを実行すると、"
+                            "各モデルの出力がここに自動で横並び表示されます。"
+                        ).classes("text-sm text-slate-500 py-4")
+
+            # ==============================================================
             # Tab 4: Persistent Leaderboard + Interactive Weight Simulator
             # ==============================================================
             with ui.tab_panel(tab_lb):
@@ -2060,7 +2926,7 @@ def create_web_app(leaderboard_path: str | Path = DEFAULT_LEADERBOARD_PATH) -> N
                         value="all",
                         label="データセット絞り込み",
                         on_change=lambda _: refresh_leaderboard_view(),
-                    ).classes("w-56")
+                    ).classes("w-64").props("outlined dense")
                     ui.button("再読み込み", on_click=lambda: refresh_leaderboard_view()).props("outline size=sm")
                     ui.button(
                         "LEADERBOARD.md をDL",
@@ -2163,7 +3029,7 @@ def create_web_app(leaderboard_path: str | Path = DEFAULT_LEADERBOARD_PATH) -> N
                             {
                                 "id": t.task_id,
                                 "kind": "推敲" if t.task_type == "revision" else "生成",
-                                "category": t.subgenre or t.genre,
+                                "category": t.subgenre or "-",
                                 "prompt": t.prompt,
                             }
                             for t in tasks
@@ -2184,7 +3050,7 @@ def create_web_app(leaderboard_path: str | Path = DEFAULT_LEADERBOARD_PATH) -> N
                     value="ja-biz-24",
                     label="閲覧するデータセット",
                     on_change=lambda e: render_ds_table(e.value),
-                ).classes("w-64 mb-2")
+                ).classes("w-72 mb-2").props("outlined dense")
                 render_ds_table("ja-biz-24")
 
     _ = app
