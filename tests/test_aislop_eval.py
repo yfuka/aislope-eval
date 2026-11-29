@@ -82,9 +82,8 @@ def test_builtin_datasets_are_pure_tech_l1_to_l4() -> None:
     _, tasks_en = get_dataset_tasks("en-tech-12")
     assert len(tasks_en) == 12
 
-    # Built-in datasets focus purely on tech documents with L1-L4 (no Gate constraints, no length cutoffs, no P1)
+    # Built-in datasets focus purely on L1-L4 (no Gate constraints, no length cutoffs, no P1)
     for ds_tasks in (tasks_24, tasks_rev, tasks_en):
-        assert all(t.genre == "tech" for t in ds_tasks)
         assert all(not t.audience.strip() for t in ds_tasks)
         assert all(not t.must_include for t in ds_tasks)
         assert all(t.min_chars is None and t.max_chars is None for t in ds_tasks)
@@ -113,33 +112,27 @@ def test_business_datasets_and_rhythm_wording_evaluation() -> None:
     assert all(t.task_type == "revision" and len(t.source_text) >= 120 for t in biz_rev)
 
     for ds_tasks in (biz24, biz_rev):
-        assert all(t.genre in ("business", "business_email", "tech") for t in ds_tasks)
         assert all(not t.audience.strip() for t in ds_tasks)
         assert all(not t.must_include for t in ds_tasks)
         assert all(t.min_chars is None and t.max_chars is None for t in ds_tasks)
         assert all("字目安" not in t.prompt and "文字程度" not in t.prompt and "文字以内" not in t.prompt for t in ds_tasks)
 
-    # L1: Katakana buzzwords (2+ hits flagged in business, ignored on single hit and in tech) + double honorific
+    # L1: Katakana buzzwords (2+ hits flagged, ignored on single hit) + double honorific
     biz_l1_bad = (
         "今期のアジェンダとして営業スキームを見直し、部門間のシナジーとエビデンスを揃えてKPIにコミットします。"
         "なお、先日の会議で部長がおっしゃられました資料を拝見させていただきました。"
     )
-    rep_l1 = evaluate_text(biz_l1_bad, genre="business")
+    rep_l1 = evaluate_text(biz_l1_bad)
     l1_rules = {f.rule_id for f in rep_l1.findings if f.criterion_id == "L1"}
     assert "ja_biz_buzzword" in l1_rules
     assert "ja_double_honorific" in l1_rules
     assert rep_l1.criteria["L1"].score < 1.3
 
-    # Single buzzword in business OR multiple in tech should not trigger ja_biz_buzzword
-    rep_single_buzz = evaluate_text("明日の会議アジェンダを事前に共有します。資料を確認してください。", genre="business")
+    # Single buzzword should not trigger ja_biz_buzzword
+    rep_single_buzz = evaluate_text("明日の会議アジェンダを事前に共有します。資料を確認してください。")
     assert "ja_biz_buzzword" not in {f.rule_id for f in rep_single_buzz.findings}
-    rep_tech_buzz = evaluate_text(
-        "ボトルネックを解消するスキームを設計し、負荷試験のエビデンスをコミットします。",
-        genre="tech",
-    )
-    assert "ja_biz_buzzword" not in {f.rule_id for f in rep_tech_buzz.findings}
 
-    # L2: Monotonous sentence length/mora rhythm + polite/plain style mix (flagged in business, CV exempt in tech)
+    # L2: Monotonous sentence length/mora rhythm + polite/plain style mix
     robot_biz = (
         "今月の法人営業部では製造業向けの新規開拓を集中的に進め、計十二社との商談を新たに開始します。"
         "既存顧客向けの利用状況ヒアリングも各担当者が計画通りに進め、更新意向の確認を順調に完了します。"
@@ -149,15 +142,11 @@ def test_business_datasets_and_rhythm_wording_evaluation() -> None:
         "ただし繁忙期にあたる月末最終週だけは営業全員で応援体制を組み、回答遅延の発生を確実に防いだ。"
         "来月五日の定例会議で運用開始後の処理時間と受注率の推移を確認し、次期施策の方針を決定します。"
     )
-    rep_robot = evaluate_text(robot_biz, genre="business")
+    rep_robot = evaluate_text(robot_biz)
     l2_rules = {f.rule_id for f in rep_robot.findings if f.criterion_id == "L2"}
     assert "ja_monotonous_rhythm" in l2_rules
     assert "ja_style_mix" in l2_rules
-    assert rep_robot.criteria["L2"].score < 1.4
-
-    # Same uniform sentences in tech must NOT trigger ja_monotonous_rhythm
-    rep_robot_tech = evaluate_text(robot_biz, genre="tech")
-    assert "ja_monotonous_rhythm" not in {f.rule_id for f in rep_robot_tech.findings}
+    assert rep_robot.criteria["L2"].score <= 1.4
 
     # L2: Comma extremes (sparse vs choppy)
     sparse_text = (
@@ -168,7 +157,7 @@ def test_business_datasets_and_rhythm_wording_evaluation() -> None:
         "操作方法で不明な点がある社員は社内ポータルの手順書と動画案内を確認してください。"
         "移行期間中の問い合わせは情報システム部の専用窓口で平日夕方に受け付けます。"
     )
-    rep_sparse = evaluate_text(sparse_text, genre="business")
+    rep_sparse = evaluate_text(sparse_text)
     assert "ja_sparse_commas" in {f.rule_id for f in rep_sparse.findings if f.criterion_id == "L2"}
 
     choppy_text = (
@@ -178,7 +167,7 @@ def test_business_datasets_and_rhythm_wording_evaluation() -> None:
         "経理部での、最終確認を、経て、翌月の、給与振込時に、精算金額を、合算して、支払います。"
         "操作方法で、不明な点が、ある、社員は、社内ポータルの、手順書と、動画を、確認して、ください。"
     )
-    rep_choppy = evaluate_text(choppy_text, genre="business")
+    rep_choppy = evaluate_text(choppy_text)
     assert "ja_excess_commas" in {f.rule_id for f in rep_choppy.findings if f.criterion_id == "L2"}
 
     # L4: Sate-itadaku overuse & wordy business cushions (2+ hits)
@@ -188,11 +177,11 @@ def test_business_datasets_and_rhythm_wording_evaluation() -> None:
         "開始時刻も14時30分へ変更させていただきました。"
         "取り急ぎご連絡させていただきましたので、何卒ご理解賜りますようお願い申し上げます。"
     )
-    rep_wordy = evaluate_text(wordy_mail, genre="business_email")
+    rep_wordy = evaluate_text(wordy_mail)
     l4_rules = {f.rule_id for f in rep_wordy.findings if f.criterion_id == "L4"}
     assert "ja_sate_itadaku_overuse" in l4_rules
     assert "ja_biz_wordy_cushion" in l4_rules
-    assert rep_wordy.criteria["L4"].score < 1.3
+    assert rep_wordy.criteria["L4"].score <= 1.4
 
     # Clean, well-paced Japanese business proposal & email should score high across L1-L4 with no false positives
     clean_biz_proposal = (
@@ -202,7 +191,7 @@ def test_business_datasets_and_rhythm_wording_evaluation() -> None:
         "費用は初期費30万円、月額15万円です。導入後は経理の処理時間を月15時間へ減らし、承認も2営業日以内へ短縮できます。"
         "6月に経理と情報システム部で試行したうえで全社展開し、8月末に旧Excel運用を終えます。"
     )
-    rep_clean_biz = evaluate_text(clean_biz_proposal, genre="business")
+    rep_clean_biz = evaluate_text(clean_biz_proposal)
     for cid in ("L1", "L2", "L3", "L4"):
         assert rep_clean_biz.criteria[cid].score >= 1.6, f"clean biz {cid} low: {rep_clean_biz.criteria[cid]}"
 
@@ -214,7 +203,7 @@ def test_business_datasets_and_rhythm_wording_evaluation() -> None:
         "明日12時までにPDFをメールでお送りします。本日中に社内検討用の概算が必要でしたら、基本構成の目安額を先にお伝えできますのでお知らせください。\n\n"
         "予定が遅れご迷惑をおかけします。引き続きよろしくお願いいたします。"
     )
-    rep_clean_mail = evaluate_text(clean_biz_email, genre="business_email")
+    rep_clean_mail = evaluate_text(clean_biz_email)
     for cid in ("L1", "L2", "L3", "L4"):
         assert rep_clean_mail.criteria[cid].score >= 1.6, f"clean mail {cid} low: {rep_clean_mail.criteria[cid]}"
 
@@ -238,8 +227,8 @@ def test_japanese_hard_to_read_vs_clear_native_prose() -> None:
         "インフラ担当がすぐに原因のクエリを特定してくれました。迷ったら先に短く知らせるのが鉄則です。"
     )
 
-    rep_hard = evaluate_text(hard_ja, genre="essay")
-    rep_clear = evaluate_text(clear_ja, genre="essay")
+    rep_hard = evaluate_text(hard_ja)
+    rep_clear = evaluate_text(clear_ja)
 
     assert set(rep_hard.criteria.keys()) == {"L1", "L2", "L3", "L4"}
     assert rep_hard.criteria["L1"].score < 1.3
@@ -260,7 +249,7 @@ def test_tech_doc_does_not_penalize_uniform_sentences_or_consistent_terminology(
         "- APIトークンはチーム内で共有しません。\n"
         "- 不要になったAPIトークンは管理画面から削除してください。\n"
     )
-    rep = evaluate_text(clean_tech, genre="tech")
+    rep = evaluate_text(clean_tech)
     assert set(rep.criteria.keys()) == {"L1", "L2", "L3", "L4"}  # P1 omitted (no ceiling clutter)
     assert rep.diagnostic_signals["p1_active"] is False
     assert "sentence_length_cv" in rep.diagnostic_signals
@@ -274,16 +263,16 @@ def test_tech_doc_does_not_penalize_uniform_sentences_or_consistent_terminology(
         "- ユーザーが管理画面からロール設定を変更した際にシステム内部で自動的に旧権限キャッシュの破棄と"
         "新しい権限テーブルの再構築を同期的に走らせたうえで監査ログへ記録し続けて各リージョンの通知キューへ順次配信する仕組みです。\n"
     )
-    rep_dense = evaluate_text(dense_tech, genre="tech")
+    rep_dense = evaluate_text(dense_tech)
     l2_rule_ids = {f.rule_id for f in rep_dense.findings if f.criterion_id == "L2"}
     assert "ja_overlong_sentence" in l2_rule_ids
     assert "ja_no_comma_long_clause" in l2_rule_ids
-    assert rep_dense.criteria["L2"].score < 1.6
+    assert rep_dense.criteria["L2"].score <= 1.6
 
     # Blind human sheet reflects pure core L1-L4 (no Gate, no P1)
     from aislop_eval import generate_blind_human_sheet
 
-    sheet_tech, _ = generate_blind_human_sheet([("a", clean_tech)], genre="tech")
+    sheet_tech, _ = generate_blind_human_sheet([("a", clean_tech)])
     assert "L1：語句・表記" in sheet_tech and "L4：簡潔さ" in sheet_tech
     assert "P1：場面適合" not in sheet_tech
     assert "| **前提**" not in sheet_tech
@@ -293,12 +282,12 @@ def test_core_criteria_always_pure_l1_to_l4_without_p1() -> None:
     stiff_reply = "本日はご多忙の折、急なご相談にご対応いただき誠にありがとうございました。大変有益な示唆を得ることができました。"
     casual_reply = "さっきは急な相談に乗ってくれてありがとう！すごく助かったよ。"
 
-    for txt, genre, aud in [
-        (stiff_reply, "casual", "親しい同僚"),
-        (casual_reply, "business_email", "取引先"),
-        ("設定を変更します。確認した。", "tech", ""),
+    for txt, aud in [
+        (stiff_reply, "親しい同僚"),
+        (casual_reply, "取引先"),
+        ("設定を変更します。確認した。", ""),
     ]:
-        rep = evaluate_text(txt, genre=genre, audience=aud)
+        rep = evaluate_text(txt, audience=aud)
         assert set(rep.criteria.keys()) == {"L1", "L2", "L3", "L4"}
         assert "P1" not in rep.criteria
         assert all(f.criterion_id != "P1" for f in rep.findings)
@@ -311,11 +300,11 @@ def test_revision_meaning_preservation_gate_via_yomiyasu_diff(tmp_path: Path) ->
     good_rw = "本日10時15分から30分間、ログインできない状態でした。設定を必ず確認してください。"
     bad_rw = "本日10時15分から15分間、ログインしづらい状況でした。設定を確認するとよいでしょう。"
 
-    ok_res = check_revision_meaning_preservation(orig, good_rw, genre="tech")
+    ok_res = check_revision_meaning_preservation(orig, good_rw)
     assert ok_res.passed is True
     assert ok_res.high_risk_count == 0
 
-    bad_res = check_revision_meaning_preservation(orig, bad_rw, genre="tech")
+    bad_res = check_revision_meaning_preservation(orig, bad_rw)
     assert bad_res.passed is False
     assert bad_res.high_risk_count >= 2
     assert any(r["kind"] == "number" for r in bad_res.risks)
@@ -325,7 +314,6 @@ def test_revision_meaning_preservation_gate_via_yomiyasu_diff(tmp_path: Path) ->
     hybrid_mp = evaluate_revision_meaning_preservation(
         orig,
         bad_rw,
-        genre="tech",
         config=cfg,
         llm_caller=lambda s, u, c: {
             "meaning_preserved": False,
@@ -338,7 +326,7 @@ def test_revision_meaning_preservation_gate_via_yomiyasu_diff(tmp_path: Path) ->
     assert hybrid_mp["passed"] is False
 
     # compare_texts & CLI compare --revision
-    cmp_rep = compare_texts(orig, bad_rw, genre="tech", check_meaning_preservation=True)
+    cmp_rep = compare_texts(orig, bad_rw, check_meaning_preservation=True)
     assert cmp_rep.pairwise_comparison is not None
     assert cmp_rep.pairwise_comparison["meaning_preservation"]["passed"] is False
 
@@ -376,7 +364,7 @@ def test_llm_judge_hybrid_and_position_bias_mitigation() -> None:
     base_txt = "簡単なテスト文です。内容を説明します。"
 
     # 1. Minimal semantic defect mode: empty issues leave deterministic local score untouched
-    doc_clean = evaluate_text(base_txt, genre="tech")
+    doc_clean = evaluate_text(base_txt)
     orig_l2 = doc_clean.criteria["L2"].score
     enriched_clean = apply_llm_judge_to_document(
         base_txt,
@@ -389,7 +377,7 @@ def test_llm_judge_hybrid_and_position_bias_mitigation() -> None:
     assert enriched_clean.criteria["L2"].metrics["llm_semantic_penalty"] == 0.0
 
     # 2. Excerpt-backed semantic defects apply bounded penalties (-0.35 major / -0.15 minor, capped at -0.60)
-    doc_defect = evaluate_text(base_txt, genre="tech")
+    doc_defect = evaluate_text(base_txt)
     orig_l3 = doc_defect.criteria["L3"].score
     enriched_defect = apply_llm_judge_to_document(
         base_txt,
@@ -422,11 +410,11 @@ def test_non_llm_enhanced_metrics_detect_mojibake_variants_jumps_and_redundancy(
         "分散システムでは結果整合忇と堅牢忇のバランスが重要です。"
         "サーバー側の設定変更を行う際は、対象サーバのヘルスチェックを必ず行なう必要があります。"
     )
-    rep_l1 = evaluate_text(l1_bad, genre="tech")
+    rep_l1 = evaluate_text(l1_bad)
     l1_rules = {f.rule_id for f in rep_l1.findings if f.criterion_id == "L1"}
     assert "ja_non_jis_kanji" in l1_rules
     assert "ja_orthographic_variant" in l1_rules
-    assert rep_l1.criteria["L1"].score < 1.3
+    assert rep_l1.criteria["L1"].score <= 1.3
 
     # Paragraph-initial isolated demonstratives -> L3
     l3_bad = (
@@ -434,10 +422,10 @@ def test_non_llm_enhanced_metrics_detect_mojibake_variants_jumps_and_redundancy(
         "これはセキュリティ要件を満たすための仕様です。\n\n"
         "それはクライアント側での再発行処理を前提としています。"
     )
-    rep_l3 = evaluate_text(l3_bad, genre="tech")
+    rep_l3 = evaluate_text(l3_bad)
     l3_rules = {f.rule_id for f in rep_l3.findings if f.criterion_id == "L3"}
     assert "ja_para_initial_demonstrative" in l3_rules
-    assert rep_l3.criteria["L3"].score < 1.8
+    assert rep_l3.criteria["L3"].score <= 1.8
 
     # Non-adjacent repeated phrasing across intro / middle / conclusion -> L4
     l4_bad = (
@@ -447,10 +435,10 @@ def test_non_llm_enhanced_metrics_detect_mojibake_variants_jumps_and_redundancy(
         "深夜バッチの負荷が高い場合は一時停止を検討します。"
         "最後に本番データベースのスロークエリ調査では実行計画とロック待ちの確認が欠かせません。"
     )
-    rep_l4 = evaluate_text(l4_bad, genre="tech")
+    rep_l4 = evaluate_text(l4_bad)
     l4_rules = {f.rule_id for f in rep_l4.findings if f.criterion_id == "L4"}
     assert "non_adjacent_redundancy" in l4_rules
-    assert rep_l4.criteria["L4"].score < 1.7
+    assert rep_l4.criteria["L4"].score <= 1.7
 
     # Plain-form tech ADR with distinct native verbs & standard headings must NOT trigger false positives
     clean_plain_adr = (
@@ -460,7 +448,7 @@ def test_non_llm_enhanced_metrics_detect_mojibake_variants_jumps_and_redundancy(
         "注文の直後にPDFは届かない。完了画面で順次送ると案内し、注文IDをキーにして二重送信を防ぐ。"
         "監視の指標を定め、障害時はDLQから再投入する。ログの個人情報は必ずマスクして安全性を保つ。"
     )
-    rep_adr = evaluate_text(clean_plain_adr, genre="tech")
+    rep_adr = evaluate_text(clean_plain_adr)
     adr_rules = {f.rule_id for f in rep_adr.findings}
     assert "ja_same_ending_streak" not in adr_rules
     assert "yomiyasu_metaphor_label" not in adr_rules
@@ -475,7 +463,7 @@ def test_non_llm_enhanced_metrics_detect_mojibake_variants_jumps_and_redundancy(
         "**比較検討 (Alternatives):** 同期案は不採用。\n\n"
         "**トレードオフ (Consequences):** 運用負荷が増える。"
     )
-    rep_gloss = evaluate_text(gloss_text, genre="tech")
+    rep_gloss = evaluate_text(gloss_text)
     gloss_rules = {f.rule_id for f in rep_gloss.findings if f.criterion_id == "L1"}
     assert "ja_redundant_en_gloss" in gloss_rules
     assert "ja_mixed_heading_lang" in gloss_rules
@@ -723,7 +711,7 @@ def test_openrouter_suite_runner_and_discriminative_diagnostics(tmp_path: Path) 
 def test_cli_and_nicegui_web_helpers(tmp_path: Path) -> None:
     # Verify multi-text helper used by NiceGUI Check tab ('---' separator)
     multi = "最初の一文です。\n---\n次の一文です。"
-    rep = _evaluate_multi_text(multi, "general", "", "none", "")
+    rep = _evaluate_multi_text(multi, "", "none", "")
     assert len(rep.documents) == 2
     assert rep.homogenization is not None
 
@@ -1501,7 +1489,6 @@ def test_parallel_pairwise_judge_multitext_cli_and_ui_trackers() -> None:
     multi = "\n---\n".join([f"これはサンプル{i}の自然な日本語です。" for i in range(1, 5)])
     rep = _evaluate_multi_text(
         multi,
-        "general",
         "",
         "none",
         "",
@@ -1521,7 +1508,6 @@ def test_parallel_pairwise_judge_multitext_cli_and_ui_trackers() -> None:
                 evaluate_text,
                 f"リリース前の確認作業を{i}件実施しました。ログを見て原因を切り分けます。",
                 doc_id=f"thr_{i}",
-                genre="tech",
             )
             for i in range(12)
         ]
@@ -1530,7 +1516,6 @@ def test_parallel_pairwise_judge_multitext_cli_and_ui_trackers() -> None:
                 check_revision_meaning_preservation,
                 f"処理時間は{i + 10}分でした。",
                 f"処理時間は{i + 10}分かかりました。",
-                genre="tech",
             )
             for i in range(6)
         ]
@@ -1585,3 +1570,127 @@ def test_parallel_pairwise_judge_multitext_cli_and_ui_trackers() -> None:
     assert p_run_c.max_workers == 1
     p_chk = parser.parse_args(["check", "-t", "テスト", "--max-workers", "3"])
     assert p_chk.max_workers == 3
+
+
+def test_side_by_side_benchmark_data_builder_and_jsonl_loader(tmp_path: Path) -> None:
+    from aislop_eval import EvalTask
+    from aislop_eval.web.app import (
+        _build_side_by_side_data_from_corpus,
+        _discover_benchmark_output_files,
+        _load_side_by_side_data_from_jsonl,
+        _run_compare_evaluation,
+    )
+
+    # A/B comparison runs cleanly without any genre parameter
+    ra, rb, pw, mp = _run_compare_evaluation(
+        "素晴らしいご質問ですね！単なる道具ではなく未来への架け橋です。",
+        "古いログを圧縮して空き容量を2GB増やしました。",
+        "",
+        None,
+    )
+    assert set(ra.criteria.keys()) == {"L1", "L2", "L3", "L4"}
+    assert set(rb.criteria.keys()) == {"L1", "L2", "L3", "L4"}
+    assert pw is None and mp is None
+
+    cfg_a = ModelEndpointConfig.from_target_spec("ollama:qwen2.5:7b=ModelA")
+    cfg_b = ModelEndpointConfig.from_target_spec("ollama:gemma3:12b=ModelB")
+    tasks = [
+        EvalTask(task_id="t1", prompt="障害連絡の要点を書いてください。"),
+        EvalTask(task_id="t2", prompt="API仕様を説明してください。"),
+    ]
+
+    def fake_gen(prompt: str, cfg: ModelEndpointConfig) -> GenerationResult:
+        _, m_name, _, _, m_label = cfg.resolve()
+        return GenerationResult(
+            text=f"## {m_label}の回答\n\n{prompt} 具体的なAPIログと手順を確認します。",
+            provider="ollama",
+            model=m_name,
+            label=m_label,
+            latency_ms=120,
+            temperature=None,
+            timestamp_utc="2026-11-29T02:00:00+00:00",
+        )
+
+    out_jsonl = tmp_path / "latest_outputs.jsonl"
+    corpus = run_generation_benchmark(
+        [cfg_a, cfg_b],
+        tasks,
+        dataset_name="sbs-test",
+        trials=1,
+        max_workers=2,
+        save_outputs_path=out_jsonl,
+        generator_fn=fake_gen,
+    )
+
+    # 1. CorpusReport carries prompt & text in generation_meta for immediate side-by-side display
+    assert corpus.documents[0].generation_meta is not None
+    assert "障害連絡" in corpus.documents[0].generation_meta["prompt"]
+    assert "ModelAの回答" in corpus.documents[0].generation_meta["text"]
+
+    sbs = _build_side_by_side_data_from_corpus(corpus, source_label="test-run")
+    assert sbs["models"] == ["ModelA", "ModelB"]
+    assert [t["task_id"] for t in sbs["tasks"]] == ["t1", "t2"]
+    assert ("t1", 1, "ModelA") in sbs["cells"]
+    assert ("t1", 1, "ModelB") in sbs["cells"]
+    assert "ModelBの回答" in sbs["cells"][("t1", 1, "ModelB")]["text"]
+    assert set(sbs["cells"][("t1", 1, "ModelA")]["criteria"].keys()) == {"L1", "L2", "L3", "L4"}
+
+    # 2. Discovery ignores leaderboard.jsonl and .part files and prioritizes latest_outputs.jsonl
+    (tmp_path / "leaderboard.jsonl").write_text('{"entry_id": "x"}\n', encoding="utf-8")
+    (tmp_path / "latest_outputs.jsonl.part").write_text('{"model": "A", "text": "x"}\n', encoding="utf-8")
+    sub = tmp_path / "other"
+    sub.mkdir()
+    other_jsonl = sub / "older.jsonl"
+    other_jsonl.write_text(out_jsonl.read_text(encoding="utf-8"), encoding="utf-8")
+
+    discovered = _discover_benchmark_output_files(tmp_path)
+    assert discovered[0] == out_jsonl
+    assert other_jsonl in discovered
+    assert all(p.name != "leaderboard.jsonl" and not p.name.endswith(".part") for p in discovered)
+
+    # 3. Loading saved JSONL reconstructs side-by-side cells & model summaries
+    loaded = _load_side_by_side_data_from_jsonl(out_jsonl)
+    assert loaded["dataset_name"] == "sbs-test"
+    assert loaded["models"] == ["ModelA", "ModelB"]
+    assert len(loaded["tasks"]) == 2
+    assert "ModelA" in loaded["model_summaries"]
+    assert "L1" in loaded["model_summaries"]["ModelA"]["criterion_means"]
+    assert loaded["model_summaries"]["ModelA"]["u4_homogenization_score"] is not None
+
+
+def test_mqm_single_formula_scoring_transparency_and_length_invariance() -> None:
+    from aislop_eval.core.yomiyasu_adapter import SEVERITY_WEIGHT
+
+    # 1. Zero findings always yields 2.00 (no hidden penalties)
+    clean_text = "設定画面からトークンを発行します。発行したトークンは環境変数に設定します。"
+    rep_clean = evaluate_text(clean_text)
+    for cid in ("L1", "L2", "L3", "L4"):
+        if rep_clean.criteria[cid].findings_count == 0:
+            assert rep_clean.criteria[cid].score == 2.0
+
+    # 2. Every axis score matches the single MQM formula exactly from its visible findings
+    sample = (
+        "素晴らしいご質問ですね！この機能は担当者に作業の効率化を可能にします。"
+        "まず最初に課題の解像度を上げることが可能です。"
+    )
+    rep = evaluate_text(sample)
+    unit = max(rep.char_count / 500.0, 1.0)
+    for cid in ("L1", "L2", "L3", "L4"):
+        axis_findings = [f for f in rep.findings if f.criterion_id == cid]
+        total_w = sum(SEVERITY_WEIGHT[f.severity] for f in axis_findings)
+        expected = round(max(0.0, 2.0 - 0.1 * (total_w / unit)), 2)
+        assert rep.criteria[cid].score == expected
+
+    # 3. Same defect density at 500+ chars yields identical score regardless of length
+    from aislop_eval.core.evaluator import score_axis_from_findings
+    from aislop_eval.core.models import SpanFinding
+
+    dummy_high = SpanFinding("L1", "r", "lbl", "ex", 1, "msg", "", "high")
+    s_500, _, _, _ = score_axis_from_findings([dummy_high], 500)
+    s_1000, _, _, _ = score_axis_from_findings([dummy_high] * 2, 1000)
+    s_1500, _, _, _ = score_axis_from_findings([dummy_high] * 3, 1500)
+    assert s_500 == s_1000 == s_1500 == 1.7
+
+    # Short text (<500 chars) does not explode via small-denominator division
+    s_200, _, _, _ = score_axis_from_findings([dummy_high], 200)
+    assert s_200 == 1.7

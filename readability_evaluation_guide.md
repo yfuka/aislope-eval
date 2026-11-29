@@ -144,11 +144,18 @@ flowchart TD
 
 ## 4. ハイブリッド計測設計（ルールベース ＋ LLM-as-a-Judge ＋ 人手検証）
 
-### 4-1. 役割分担の基本方針（モデル非依存ローカル主軸 ＋ Judge 最小限）
+### 4-1. 役割分担と採点式（モデル非依存ローカル主軸・単一 MQM 方式）
 
+* **採点式は仮定を最小化した単一の MQM エラー密度式（日英・L1〜L4 共通）**：
+  * **指摘の重みは 3 段階の整数のみ**：`high = 3`（重大）、`warning = 2`（中）、`info = 1`（軽微）
+  * **画面に表示される指摘（`findings`）だけから算出**し、裏での隠し減点や個別のマジック重み・複雑な逓減定数は持たない（指摘 0 件なら必ず `2.00` 点）。
+  * **計算式（全軸共通）**：
+    $$\text{unit} = \max(\text{文字数} / 500,\; 1.0), \quad \text{score} = \max\!\left(0.0,\; 2.0 - 0.1 \times \frac{\sum_{f \in \text{軸}} w(f)}{\text{unit}}\right)$$
+    * 500字以下は `unit = 1.0`（`high: -0.30` / `warning: -0.20` / `info: -0.10`）、500字超は 500字あたりの密度へ線形正規化。
+    * 判定：`good >= 1.50` / `warn >= 0.80` / `bad < 0.80`。
 * **モデル非依存のローカル計測を主軸（既定・\$0・完全再現）とする**：
-  * **`yomiyasu` ベンダー同梱＋薄いアダプタ層（MIT帰属）**：[nanaism/yomiyasu](https://github.com/nanaism/yomiyasu)（v3.4.1, MIT License）の `yomiyasu_lint.py` / `yomiyasu_diff.py` と辞書を無改変同梱し、表層の AI クセ・曖昧比喩・翻訳調・冗長前置き・不要装飾を 31 ルールで抽出して L1〜L4 へマッピングする。
-  * **`SudachiPy`（形態素・構文・文書統計解析）**：正規表現ベースの `yomiyasu` では取りにくい **非JIS/文字化け漢字・同一文書内の表記揺れ（L1）、1文長・読点なし長節・`名詞+の`連鎖・複合名詞・サ変名詞・格助詞重複・逆接連続・文末連続（L2）、隣接文の話題断絶率・段落頭孤立指示語・文頭接続詞/指示語率（L3）、非隣接を含む全文ペアの言い換え水増し（L4）** を [ja_nlp.py](file:///c:/work/aislope-eval/src/aislop_eval/core/ja_nlp.py) / [evaluator.py](file:///c:/work/aislope-eval/src/aislop_eval/core/evaluator.py) で決定的に計測する。
+  * **`yomiyasu` ベンダー同梱＋薄いアダプタ層（MIT帰属）**：[nanaism/yomiyasu](https://github.com/nanaism/yomiyasu)（v3.4.1, MIT License）の `yomiyasu_lint.py` / `yomiyasu_diff.py` と辞書を無改変同梱し、表層の AI クセ・曖昧比喩・翻訳調・冗長前置き・不要装飾を 3 段階重大度付きの指摘として L1〜L4 へマッピングする。
+  * **`SudachiPy`（形態素・構文・文書統計解析）**：正規表現ベースの `yomiyasu` では取りにくい **非JIS/文字化け漢字・同一文書内の表記揺れ（L1）、1文長・読点なし長節・`名詞+の`連鎖・複合名詞・格助詞重複・逆接連続・文末連続・文体混在（L2）、隣接文の話題断絶率・段落頭孤立指示語・文頭接続詞/指示語率（L3）、非隣接を含む全文ペアの言い換え水増し（L4）** を [ja_nlp.py](file:///c:/work/aislope-eval/src/aislop_eval/core/ja_nlp.py) / [evaluator.py](file:///c:/work/aislope-eval/src/aislop_eval/core/evaluator.py) で決定的に計測する。
   * **係り受け解析（GiNZA / spaCy 等）は導入しない**：モデルサイズ・速度・誤解析コストの観点から見送り。
 * **LLM-as-a-Judge は「最低限の意味的欠陥チェック」に限定（任意オプション）**：
   * 既定のベンチマーク実行では Judge をオフ（完全ローカル・追加課金ゼロ）とする。
