@@ -82,7 +82,6 @@ class LeaderboardStore:
                 provider=prov,
                 model_name=m_name,
                 document_count=int(info.get("document_count", 0)),
-                quality_gate_pass_rate=float(info.get("quality_gate_pass_rate", 1.0)),
                 criterion_means=dict(info.get("criterion_means", {})),
                 u4_homogenization_score=(
                     float(info["u4_homogenization_score"])

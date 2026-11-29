@@ -82,11 +82,8 @@ def test_builtin_datasets_are_pure_tech_l1_to_l4() -> None:
     _, tasks_en = get_dataset_tasks("en-tech-12")
     assert len(tasks_en) == 12
 
-    # Built-in datasets focus purely on L1-L4 (no Gate constraints, no length cutoffs, no P1)
+    # Built-in datasets focus purely on L1-L4 (no length cutoffs in prompts)
     for ds_tasks in (tasks_24, tasks_rev, tasks_en):
-        assert all(not t.audience.strip() for t in ds_tasks)
-        assert all(not t.must_include for t in ds_tasks)
-        assert all(t.min_chars is None and t.max_chars is None for t in ds_tasks)
         assert all("目安" not in t.prompt and "words)" not in t.prompt for t in ds_tasks)
 
     # Backwards-compatible aliases resolve cleanly to the tech-focused datasets
@@ -112,9 +109,6 @@ def test_business_datasets_and_rhythm_wording_evaluation() -> None:
     assert all(t.task_type == "revision" and len(t.source_text) >= 120 for t in biz_rev)
 
     for ds_tasks in (biz24, biz_rev):
-        assert all(not t.audience.strip() for t in ds_tasks)
-        assert all(not t.must_include for t in ds_tasks)
-        assert all(t.min_chars is None and t.max_chars is None for t in ds_tasks)
         assert all("字目安" not in t.prompt and "文字程度" not in t.prompt and "文字以内" not in t.prompt for t in ds_tasks)
 
     # L1: Katakana buzzwords (2+ hits flagged, ignored on single hit) + double honorific
@@ -250,8 +244,7 @@ def test_tech_doc_does_not_penalize_uniform_sentences_or_consistent_terminology(
         "- 不要になったAPIトークンは管理画面から削除してください。\n"
     )
     rep = evaluate_text(clean_tech)
-    assert set(rep.criteria.keys()) == {"L1", "L2", "L3", "L4"}  # P1 omitted (no ceiling clutter)
-    assert rep.diagnostic_signals["p1_active"] is False
+    assert set(rep.criteria.keys()) == {"L1", "L2", "L3", "L4"}
     assert "sentence_length_cv" in rep.diagnostic_signals
     assert "lexical_mattr" in rep.diagnostic_signals
     for cid in ("L1", "L2", "L3", "L4"):
@@ -282,12 +275,12 @@ def test_core_criteria_always_pure_l1_to_l4_without_p1() -> None:
     stiff_reply = "本日はご多忙の折、急なご相談にご対応いただき誠にありがとうございました。大変有益な示唆を得ることができました。"
     casual_reply = "さっきは急な相談に乗ってくれてありがとう！すごく助かったよ。"
 
-    for txt, aud in [
-        (stiff_reply, "親しい同僚"),
-        (casual_reply, "取引先"),
-        ("設定を変更します。確認した。", ""),
+    for txt in [
+        stiff_reply,
+        casual_reply,
+        "設定を変更します。確認した。",
     ]:
-        rep = evaluate_text(txt, audience=aud)
+        rep = evaluate_text(txt)
         assert set(rep.criteria.keys()) == {"L1", "L2", "L3", "L4"}
         assert "P1" not in rep.criteria
         assert all(f.criterion_id != "P1" for f in rep.findings)
@@ -531,10 +524,8 @@ def test_generation_benchmark_and_persistent_leaderboard(tmp_path: Path) -> None
     )
 
     assert len(bench.documents) == 4
-    # First 2 tasks in ja-tech-quick-6 have empty audience -> P1 is NOT triggered on clean tech docs
     nat_docs = [d for d in bench.documents if d.doc_id.startswith("NaturalModel/")]
-    assert all("P1" not in d.criteria for d in nat_docs)
-    assert all(d.quality_gate.passed for d in nat_docs)
+    assert all(set(d.criteria.keys()) == {"L1", "L2", "L3", "L4"} for d in nat_docs)
     assert lb_json.exists()
     assert (tmp_path / "LEADERBOARD.md").exists()
 
@@ -599,8 +590,7 @@ def test_revision_benchmark_meaning_preservation_and_delta(tmp_path: Path) -> No
 
     assert good_doc.generation_meta["revision_baseline"]["delta"]["L1"] > 0
     assert good_doc.generation_meta["meaning_preservation"]["passed"] is True
-    # Revision meaning check is recorded as reference metadata only (does not fail a hard Gate)
-    assert bad_doc.quality_gate.passed is True
+    # Revision meaning check is recorded as reference metadata only
     assert bad_doc.generation_meta["meaning_preservation"]["passed"] is False
     assert out_jsonl.exists()
 
@@ -711,7 +701,7 @@ def test_openrouter_suite_runner_and_discriminative_diagnostics(tmp_path: Path) 
 def test_cli_and_nicegui_web_helpers(tmp_path: Path) -> None:
     # Verify multi-text helper used by NiceGUI Check tab ('---' separator)
     multi = "最初の一文です。\n---\n次の一文です。"
-    rep = _evaluate_multi_text(multi, "", "none", "")
+    rep = _evaluate_multi_text(multi)
     assert len(rep.documents) == 2
     assert rep.homogenization is not None
 
@@ -1489,9 +1479,6 @@ def test_parallel_pairwise_judge_multitext_cli_and_ui_trackers() -> None:
     multi = "\n---\n".join([f"これはサンプル{i}の自然な日本語です。" for i in range(1, 5)])
     rep = _evaluate_multi_text(
         multi,
-        "",
-        "none",
-        "",
         max_workers=4,
         progress_callback=lambda done, tot, msg: progress_events.append((done, tot, msg)),
     )
@@ -1581,11 +1568,10 @@ def test_side_by_side_benchmark_data_builder_and_jsonl_loader(tmp_path: Path) ->
         _run_compare_evaluation,
     )
 
-    # A/B comparison runs cleanly without any genre parameter
+    # A/B comparison runs cleanly without any genre/audience parameters
     ra, rb, pw, mp = _run_compare_evaluation(
         "素晴らしいご質問ですね！単なる道具ではなく未来への架け橋です。",
         "古いログを圧縮して空き容量を2GB増やしました。",
-        "",
         None,
     )
     assert set(ra.criteria.keys()) == {"L1", "L2", "L3", "L4"}

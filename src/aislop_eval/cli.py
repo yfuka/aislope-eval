@@ -120,7 +120,6 @@ def _load_inputs(
                     {
                         "id": doc_id,
                         "text": str(txt),
-                        "audience": obj.get("audience"),
                         "prompt": obj.get("prompt"),
                     }
                 )
@@ -141,10 +140,7 @@ def evaluate_batch_records(
     records: list[dict[str, Any]],
     *,
     language: Language | None = None,
-    audience: str = "",
     task_prompt: str = "",
-    min_chars: int | None = None,
-    max_chars: int | None = None,
     judge_config: JudgeConfig | None = None,
     max_workers: int = DEFAULT_MAX_WORKERS,
     progress_callback: Callable[[int, int, str], None] | None = None,
@@ -160,16 +156,12 @@ def evaluate_batch_records(
     def _eval_one(idx: int, rec: dict[str, Any]) -> tuple[int, DocumentReport, str]:
         txt = str(rec["text"])
         rec_id = str(rec["id"])
-        rec_aud = str(rec.get("audience") or audience)
         rec_prompt = str(rec.get("prompt") or task_prompt)
 
         doc_rep = evaluate_document(
             txt,
             doc_id=rec_id,
             language=language,
-            audience=rec_aud,
-            min_chars=min_chars,
-            max_chars=max_chars,
         )
         if judge_config is not None:
             doc_rep = apply_llm_judge_to_document(
@@ -244,11 +236,6 @@ def _add_context_args(parser: argparse.ArgumentParser) -> None:
         default="auto",
         help="対象言語（既定: auto 自動判定）",
     )
-    parser.add_argument(
-        "--audience",
-        default="",
-        help="想定する相手・場面（例: '親しい同僚へのチャット', '取引先への納期変更連絡'）",
-    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -264,8 +251,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_check.add_argument("-t", "--text", default=None, help="直接評価するテキスト文字列")
     p_check.add_argument("--text-field", default="text", help="JSONL入力時の本文キー名")
     p_check.add_argument("--prompt", default="", help="元の指示プロンプト")
-    p_check.add_argument("--min-chars", type=int, default=None, help="前提条件の最小文字数")
-    p_check.add_argument("--max-chars", type=int, default=None, help="前提条件の最大文字数")
     p_check.add_argument("--fail-under", type=float, default=None, help="基準スコア下限（CI用）")
     p_check.add_argument(
         "-j",
@@ -413,7 +398,6 @@ def build_parser() -> argparse.ArgumentParser:
     # 6. sheet
     p_sheet = sub.add_parser("sheet", help="人間評価用のブラインド（匿名・ランダム順）採点シートを生成する")
     p_sheet.add_argument("targets", nargs="+", help="採点シートに含めるファイルまたはJSONL")
-    p_sheet.add_argument("--audience", default="", help="想定読者・関係性")
     p_sheet.add_argument("--prompt", default="", help="元の依頼プロンプト")
     p_sheet.add_argument("--seed", type=int, default=42, help="シャッフル用の乱数シード")
     p_sheet.add_argument("-o", "--output", default="human_eval_sheet.md", help="シート出力先Markdown")
@@ -506,10 +490,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                     corpus = evaluate_batch_records(
                         records,
                         language=lang,
-                        audience=args.audience,
                         task_prompt=args.prompt,
-                        min_chars=args.min_chars,
-                        max_chars=args.max_chars,
                         judge_config=j_cfg,
                         max_workers=args.max_workers,
                         progress_callback=lambda done, _tot, msg: progress.update(
@@ -522,10 +503,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                 corpus = evaluate_batch_records(
                     records,
                     language=lang,
-                    audience=args.audience,
                     task_prompt=args.prompt,
-                    min_chars=args.min_chars,
-                    max_chars=args.max_chars,
                     judge_config=j_cfg,
                     max_workers=args.max_workers,
                 )
@@ -534,7 +512,7 @@ def run_cli(argv: list[str] | None = None) -> int:
             if args.fail_under is not None:
                 threshold = float(args.fail_under)
                 for doc in corpus.documents:
-                    if not doc.quality_gate.passed or doc.min_criterion_score < threshold:
+                    if doc.char_count == 0 or doc.min_criterion_score < threshold:
                         return 1
                 if corpus.homogenization and corpus.homogenization.score < threshold:
                     return 1
@@ -557,7 +535,6 @@ def run_cli(argv: list[str] | None = None) -> int:
                     EvalTask(
                         task_id="prompt_01",
                         prompt=args.prompt,
-                        audience=args.audience,
                         language=lang,
                     )
                 )
@@ -701,7 +678,6 @@ def run_cli(argv: list[str] | None = None) -> int:
                     cmp_corpus = evaluate_batch_records(
                         [rec_a, rec_b],
                         language=lang,
-                        audience=args.audience,
                         task_prompt=args.prompt,
                         judge_config=None,
                     )
@@ -719,7 +695,6 @@ def run_cli(argv: list[str] | None = None) -> int:
                 base_corpus = evaluate_batch_records(
                     [rec_a, rec_b],
                     language=lang,
-                    audience=args.audience,
                     task_prompt=args.prompt,
                     judge_config=None,
                 )
@@ -732,7 +707,6 @@ def run_cli(argv: list[str] | None = None) -> int:
                         txt_a,
                         txt_b,
                         j_cfg,
-                        audience=args.audience,
                         task_prompt=args.prompt,
                         parallel=True,
                     )
@@ -805,7 +779,6 @@ def run_cli(argv: list[str] | None = None) -> int:
             items = [(str(r["id"]), str(r["text"])) for r in records]
             md_sheet, mapping = generate_blind_human_sheet(
                 items,
-                audience=args.audience,
                 task_prompt=args.prompt,
                 seed=args.seed,
             )

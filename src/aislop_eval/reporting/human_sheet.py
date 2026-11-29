@@ -8,7 +8,6 @@ import random
 def generate_blind_human_sheet(
     items: list[tuple[str, str]],
     *,
-    audience: str = "",
     task_prompt: str = "",
     seed: int | None = None,
 ) -> tuple[str, dict[str, str]]:

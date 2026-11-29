@@ -30,7 +30,6 @@ from aislop_eval.core import (
     EvalTask,
     Language,
     LeaderboardEntry,
-    QualityGateResult,
     RevisionMeaningResult,
     SpanFinding,
     YomiyasuLintOutcome,
@@ -82,7 +81,6 @@ __all__ = [
     "MODEL_CATALOG",
     "ModelEndpointConfig",
     "ModelPreset",
-    "QualityGateResult",
     "RevisionMeaningResult",
     "SUITE_CATALOG",
     "SpanFinding",
@@ -122,17 +120,13 @@ def evaluate_text(
     *,
     doc_id: str = "doc_1",
     language: Language | None = None,
-    audience: str = "",
     task_prompt: str = "",
-    must_include: list[str] | None = None,
     judge_config: JudgeConfig | None = None,
 ) -> DocumentReport:
     report = evaluate_document(
         text,
         doc_id=doc_id,
         language=language,
-        audience=audience,
-        must_include=must_include,
     )
     if judge_config is not None:
         report = apply_llm_judge_to_document(
@@ -148,7 +142,6 @@ def evaluate_batch(
     texts: list[str] | list[dict[str, Any]],
     *,
     language: Language | None = None,
-    audience: str = "",
     task_prompt: str = "",
     judge_config: JudgeConfig | None = None,
 ) -> CorpusReport:
@@ -161,14 +154,12 @@ def evaluate_batch(
                 {
                     "id": item.get("id", f"doc_{idx}"),
                     "text": item.get("text", ""),
-                    "audience": item.get("audience"),
                     "prompt": item.get("prompt"),
                 }
             )
     return evaluate_batch_records(
         records,
         language=language,
-        audience=audience,
         task_prompt=task_prompt,
         judge_config=judge_config,
     )
@@ -181,7 +172,6 @@ def compare_texts(
     id_a: str = "Text_A",
     id_b: str = "Text_B",
     language: Language | None = None,
-    audience: str = "",
     task_prompt: str = "",
     judge_config: JudgeConfig | None = None,
     check_meaning_preservation: bool = False,
@@ -189,7 +179,6 @@ def compare_texts(
     corpus = evaluate_batch_records(
         [{"id": id_a, "text": text_a}, {"id": id_b, "text": text_b}],
         language=language,
-        audience=audience,
         task_prompt=task_prompt,
         judge_config=judge_config,
     )
@@ -205,7 +194,6 @@ def compare_texts(
             text_a,
             text_b,
             judge_config,
-            audience=audience,
             task_prompt=task_prompt,
         )
     corpus.pairwise_comparison = pw

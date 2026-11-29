@@ -1,4 +1,4 @@
-"""Single-document native readability evaluator covering Gate, L1-L4, conditional P1, and diagnostics."""
+"""Single-document native readability evaluator covering L1-L4 and diagnostics."""
 
 from __future__ import annotations
 
@@ -13,18 +13,13 @@ from aislop_eval.core.lexicon import (
     JA_L1_RULES,
     JA_L2_RULES,
     JA_L4_RULES,
-    JA_P1_BARE_REQUEST_RE,
-    JA_P1_CASUAL_ENDING_RE,
-    JA_P1_CUSHION_RE,
-    JA_P1_SATE_ITADAKU_RE,
-    JA_P1_STIFF_HONORIFIC_RE,
+    JA_L4_SATE_ITADAKU_RE,
     PatternRule,
 )
 from aislop_eval.core.models import (
     CriterionScore,
     DocumentReport,
     Language,
-    QualityGateResult,
     SpanFinding,
     score_to_grade,
 )
@@ -127,33 +122,9 @@ def evaluate_document(
     *,
     doc_id: str = "doc_1",
     language: Language | None = None,
-    audience: str = "",
-    must_include: list[str] | None = None,
-    min_chars: int | None = None,
-    max_chars: int | None = None,
-    evaluate_p1: bool | None = None,
 ) -> DocumentReport:
     doc = parse_document(text, language)
     lang = doc.language
-
-    # ------------------------------------------------------------------
-    # Prerequisite Quality Gate
-    # ------------------------------------------------------------------
-    gate_issues: list[str] = []
-    if doc.char_count == 0:
-        gate_issues.append("テキストが空です。")
-    if min_chars is not None and doc.char_count < min_chars:
-        gate_issues.append(f"文字数（{doc.char_count}字）が下限（{min_chars}字）を下回っています。")
-    if max_chars is not None and doc.char_count > max_chars:
-        gate_issues.append(f"文字数（{doc.char_count}字）が上限（{max_chars}字）を超えています。")
-    if must_include:
-        lower_raw = doc.raw_text.lower()
-        for req in must_include:
-            alts = [a.strip().lower() for a in req.split("|") if a.strip()]
-            if alts and not any(a in lower_raw for a in alts):
-                gate_issues.append(f"必須情報（{req}）が含まれていません。")
-
-    quality_gate = QualityGateResult(passed=len(gate_issues) == 0, issues=gate_issues, source="local")
 
     norm_1k = max(doc.char_count, 100) / 1000.0
     all_findings: list[SpanFinding] = []
@@ -264,10 +235,8 @@ def evaluate_document(
     list_total = len(doc.bullet_items) + len(doc.numbered_items)
     headings_per_1k = round(len(doc.headings) / norm_1k, 2)
     lists_per_1k = round(list_total / norm_1k, 2)
-    bold_colon_per_1k = round(doc.bold_colon_items / norm_1k, 2)
 
     criteria: dict[str, CriterionScore] = {}
-    p1_active = False
 
     if lang == "ja" and ja_res is not None and yomi is not None:
         # Fine-grained deduplication between yomiyasu_lint and local lexicon/ja_nlp:
@@ -275,7 +244,7 @@ def evaluate_document(
         yomi_has_ending_rep = yomi.rule_counts.get("sentence_end_repetition", 0) > 0
         yomi_has_bold_label = yomi.rule_counts.get("bold_label_list", 0) > 0
 
-        def _yomi_covered_l1(rule_id: str, line_no: int, matched: str) -> bool:
+        def _yomi_covered_l1(_rule_id: str, line_no: int, matched: str) -> bool:
             msgs = (
                 yomi.rule_messages_by_line.get(("slop_vocabulary", line_no), [])
                 + yomi.rule_messages_by_line.get(("metaphor_verb", line_no), [])
@@ -500,7 +469,7 @@ def evaluate_document(
             )
 
         # ---- L4: 簡潔さ・くどさの排除 (Conciseness) ----
-        sate_matches = list(JA_P1_SATE_ITADAKU_RE.finditer(doc.stripped_code_text))
+        sate_matches = list(JA_L4_SATE_ITADAKU_RE.finditer(doc.stripped_code_text))
         sate_hits = len(sate_matches)
         if sate_hits >= 2:
             for m in sate_matches[1:5]:
@@ -656,9 +625,6 @@ def evaluate_document(
             },
             findings_count=len(l4_findings_all),
         )
-
-        # P1 and Gate are excluded from the core scoring profile; record style diagnostics only.
-        p1_active = False
     else:
         # ------------------------------------------------------------------
         # English Readability (minimal common L1-L4 layer, same unified rules)
@@ -791,7 +757,6 @@ def evaluate_document(
         "emoji_count": doc.emoji_count,
         "headings_per_1k": headings_per_1k,
         "lists_per_1k": lists_per_1k,
-        "p1_active": p1_active,
     }
     if ja_res is not None:
         diagnostic_signals["sentence_mora_cv"] = ja_res.sentence_mora_cv
@@ -820,13 +785,11 @@ def evaluate_document(
     return DocumentReport(
         doc_id=doc_id,
         language=lang,
-        audience=audience,
         char_count=doc.char_count,
         prose_char_count=doc.prose_char_count,
         word_count=doc.word_count,
         sentence_count=len(doc.all_sentences),
         paragraph_count=len(doc.prose_paragraphs),
-        quality_gate=quality_gate,
         criteria=criteria,
         diagnostic_signals=diagnostic_signals,
         raw_metrics=raw_metrics,

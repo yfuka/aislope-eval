@@ -363,11 +363,6 @@ def run_generation_benchmark(
                 gen_res.text,
                 doc_id=job.doc_id,
                 language=job.task.language,
-                audience=job.task.audience,
-                must_include=job.task.must_include,
-                min_chars=job.task.min_chars,
-                max_chars=job.task.max_chars,
-                evaluate_p1=job.task.evaluate_p1,
             )
             doc_rep.generation_meta = {
                 "model_label": gen_res.label,
@@ -375,7 +370,6 @@ def run_generation_benchmark(
                 "model": gen_res.model,
                 "task_id": job.task.task_id,
                 "task_type": job.task.task_type,
-                "pair_group": job.task.pair_group,
                 "trial": job.trial_idx,
                 "prompt": job.task.prompt,
                 "text": gen_res.text,
@@ -429,9 +423,7 @@ def run_generation_benchmark(
                 "dataset": dataset_name,
                 "task_id": job.task.task_id,
                 "task_type": job.task.task_type,
-                "pair_group": job.task.pair_group,
                 "trial": job.trial_idx,
-                "audience": job.task.audience,
                 "prompt": job.task.prompt,
                 "text": gen_res.text,
                 "temperature": gen_res.temperature,
@@ -598,9 +590,6 @@ def run_generation_benchmark(
         ]
         summary_entry: dict[str, Any] = {
             "document_count": len(m_docs),
-            "quality_gate_pass_rate": round(
-                sum(1 for d in m_docs if d.quality_gate.passed) / max(len(m_docs), 1), 3
-            ),
             "mean_chars": round(statistics.mean(d.char_count for d in m_docs), 1) if m_docs else 0.0,
             "mean_latency_ms": round(statistics.mean(latencies)) if latencies else 0,
             "criterion_means": crit_means,

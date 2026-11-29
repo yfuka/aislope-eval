@@ -1,4 +1,4 @@
-"""Pattern lexicons for native readability (L1-L4) and conditional pragmatic fit (P1)."""
+"""Pattern lexicons for native readability (L1-L4)."""
 
 from __future__ import annotations
 
@@ -327,25 +327,7 @@ EN_L4_RULES = _compile_rules(
 
 
 # =====================================================================
-# Conditional P1: Audience & Register Fit (Japanese)
+# L4 helper regex: Repeated 『〜させていただく』 (Japanese)
 # =====================================================================
 
-JA_P1_SATE_ITADAKU_RE = re.compile(r"させていただ(?:き|く|いて|けます)")
-
-JA_P1_STIFF_HONORIFIC_RE = re.compile(
-    r"(?:ご多忙の折|誠にありがとうございま|心よりお見舞い申し上げ|"
-    r"ご自愛くださ|幸甚に存じ|ご査収のほど|拝啓|敬具|貴社におかれましては|"
-    r"大変有益な示唆)"
-)
-
-JA_P1_CASUAL_ENDING_RE = re.compile(
-    r"(?:だよ[ね。！!？?]?|だね[。！!？?]?|じゃん[。！!？?]?|だよね|かな[？?]|"
-    r"ありがとう[！!]|助かったよ|よろしくね)"
-)
-
-JA_P1_CUSHION_RE = re.compile(
-    r"(?:恐れ入りますが|お手数(?:をおかけしますが|ですが)|お忙しいところ恐縮ですが|"
-    r"差し支えなければ|ご都合はいかがでしょうか|急なお願いで恐縮ですが)"
-)
-
-JA_P1_BARE_REQUEST_RE = re.compile(r"(?:してください|送ってください|対応してください|確認してください)[。]")
+JA_L4_SATE_ITADAKU_RE = re.compile(r"させていただ(?:き|く|いて|けます)")

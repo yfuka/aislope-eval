@@ -169,22 +169,13 @@ def list_datasets_metadata() -> dict[str, dict[str, Any]]:
 def _parse_task_dict(obj: dict[str, Any], idx: int) -> EvalTask:
     raw_type = str(obj.get("task_type") or ("revision" if obj.get("source_text") else "generation"))
     task_type = "revision" if raw_type == "revision" else "generation"
-    eval_p1 = obj.get("evaluate_p1")
-    if eval_p1 is not None:
-        eval_p1 = bool(eval_p1)
     return EvalTask(
         task_id=str(obj.get("id") or obj.get("task_id") or f"task_{idx:02d}"),
         prompt=str(obj["prompt"]),
         subgenre=str(obj.get("subgenre", "")),
-        pair_group=str(obj.get("pair_group", "")),
-        audience=str(obj.get("audience", "")),
         language=obj.get("language"),
-        must_include=list(obj.get("must_include", [])),
-        min_chars=obj.get("min_chars"),
-        max_chars=obj.get("max_chars"),
         task_type=task_type,
         source_text=str(obj.get("source_text", "")),
-        evaluate_p1=eval_p1,
     )
 
 

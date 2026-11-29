@@ -213,9 +213,6 @@ def evaluate_homogenization(
 
     corpus_summary = {
         "criterion_means": compute_corpus_criterion_means(docs),
-        "quality_gate_pass_rate": round(
-            sum(1 for d in docs if d.quality_gate.passed) / len(docs), 3
-        ),
         **metrics,
     }
     return criterion, corpus_summary

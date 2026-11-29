@@ -23,20 +23,14 @@ def score_to_grade(score: float) -> Grade:
 
 @dataclass
 class EvalTask:
-    """A benchmark generation or revision prompt task with context and prerequisite gates."""
+    """A benchmark generation or revision prompt task."""
 
     task_id: str
     prompt: str
     subgenre: str = ""
-    pair_group: str = ""
-    audience: str = ""
     language: Language | None = None
-    must_include: list[str] = field(default_factory=list)
-    min_chars: int | None = None
-    max_chars: int | None = None
     task_type: TaskType = "generation"
     source_text: str = ""
-    evaluate_p1: bool | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -44,7 +38,7 @@ class EvalTask:
 
 @dataclass
 class SpanFinding:
-    """A concrete span in the text causing reading friction or pragmatic mismatch."""
+    """A concrete span in the text causing reading friction."""
 
     criterion_id: str
     rule_id: str
@@ -54,18 +48,6 @@ class SpanFinding:
     message: str
     suggestion: str = ""
     severity: Severity = "warning"
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
-
-
-@dataclass
-class QualityGateResult:
-    """Prerequisite check (length constraints, required facts, instruction compliance)."""
-
-    passed: bool = True
-    issues: list[str] = field(default_factory=list)
-    source: Literal["local", "llm_judge"] = "local"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -102,13 +84,11 @@ class DocumentReport:
 
     doc_id: str
     language: Language
-    audience: str
     char_count: int
     prose_char_count: int
     word_count: int
     sentence_count: int
     paragraph_count: int
-    quality_gate: QualityGateResult
     criteria: dict[str, CriterionScore]
     diagnostic_signals: dict[str, Any] = field(default_factory=dict)
     raw_metrics: dict[str, Any] = field(default_factory=dict)
@@ -132,7 +112,6 @@ class DocumentReport:
         payload: dict[str, Any] = {
             "doc_id": self.doc_id,
             "language": self.language,
-            "audience": self.audience,
             "char_count": self.char_count,
             "prose_char_count": self.prose_char_count,
             "word_count": self.word_count,
@@ -143,10 +122,9 @@ class DocumentReport:
                 "min_criterion_score": self.min_criterion_score,
                 "note": (
                     "Scores are 0.0-2.0 per criterion (higher = easier and more natural to read). "
-                    "Inspect L1-L4 (+ conditional P1) individually rather than relying on one composite number."
+                    "Inspect L1-L4 individually rather than relying on one composite number."
                 ),
             },
-            "quality_gate": self.quality_gate.to_dict(),
             "criteria": {k: v.to_dict() for k, v in self.criteria.items()},
             "diagnostic_signals": self.diagnostic_signals,
             "raw_metrics": self.raw_metrics,
@@ -197,7 +175,6 @@ class LeaderboardEntry:
     provider: str
     model_name: str
     document_count: int
-    quality_gate_pass_rate: float
     criterion_means: dict[str, float]
     u4_homogenization_score: float | None
     mean_chars: float

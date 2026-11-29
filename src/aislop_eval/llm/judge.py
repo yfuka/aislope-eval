@@ -224,7 +224,6 @@ def judge_pairwise_position_swapped(
     text_b: str,
     config: JudgeConfig,
     *,
-    audience: str = "",
     task_prompt: str = "",
     llm_caller=call_llm_json,
     parallel: bool = True,
@@ -232,7 +231,6 @@ def judge_pairwise_position_swapped(
 ) -> dict[str, Any]:
     def _build_prompt(s1: str, s2: str) -> str:
         return (
-            f"【想定読者・場面】: {audience or '指定なし'}\n"
             f"【依頼内容】: {task_prompt or '指定なし'}\n\n"
             "出力JSON形式:\n"
             '{"winner": "Sample_1" または "Sample_2" または "tie", "reason": "簡潔な判定理由"}\n\n'

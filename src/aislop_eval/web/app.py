@@ -45,7 +45,6 @@ from aislop_eval.llm.providers import (
     MODEL_CATALOG,
     PROVIDER_LABELS,
     ModelEndpointConfig,
-    ProviderName,
     get_env_diagnostics,
     get_provider_model_options,
     get_provider_status,
@@ -680,9 +679,6 @@ class _SimpleTaskTracker:
 
 def _evaluate_multi_text(
     raw_input: str,
-    audience: str,
-    judge_prov: str,
-    judge_model: str,
     judge_config: JudgeConfig | None = None,
     *,
     max_workers: int = DEFAULT_MAX_WORKERS,
@@ -691,15 +687,7 @@ def _evaluate_multi_text(
     chunks = [c.strip() for c in raw_input.split("\n---\n") if c.strip()]
     if not chunks:
         chunks = [raw_input.strip()]
-    j_cfg = (
-        judge_config
-        if judge_config is not None
-        else (
-            JudgeConfig(provider=judge_prov, model=judge_model.strip() or None)  # type: ignore[arg-type]
-            if judge_prov != "none"
-            else None
-        )
-    )
+    j_cfg = judge_config
     total = len(chunks)
     effective_workers = min(max(1, int(max_workers)), max(total, 1))
     cb_lock = threading.Lock()
@@ -710,7 +698,6 @@ def _evaluate_multi_text(
         rep = evaluate_document(
             ch,
             doc_id=doc_id,
-            audience=audience,
         )
         if j_cfg is not None:
             if progress_callback is not None:
@@ -753,7 +740,6 @@ def _evaluate_multi_text(
 def _run_compare_evaluation(
     text_a: str,
     text_b: str,
-    audience: str,
     judge_config: JudgeConfig | None,
     *,
     check_meaning_preservation: bool = False,
@@ -763,8 +749,8 @@ def _run_compare_evaluation(
     if progress_callback:
         progress_callback(0, total_steps, "Text_A / Text_B のローカル解析を実行中...")
 
-    ra = evaluate_document(text_a, doc_id="Text_A", audience=audience)
-    rb = evaluate_document(text_b, doc_id="Text_B", audience=audience)
+    ra = evaluate_document(text_a, doc_id="Text_A")
+    rb = evaluate_document(text_b, doc_id="Text_B")
     if judge_config is None:
         mp_local = None
         if check_meaning_preservation:
@@ -805,7 +791,6 @@ def _run_compare_evaluation(
             text_a,
             text_b,
             judge_config,
-            audience=audience,
             parallel=True,
         )
         if progress_callback:
@@ -1339,12 +1324,10 @@ def _load_side_by_side_data_from_jsonl(path: Path | str) -> dict[str, Any]:
         trial = int(row.get("trial") or 1)
         doc_id = str(row.get("id") or f"{model_label}/{task_id}#t{trial}")
         raw_text = str(row.get("text") or "")
-        audience = str(row.get("audience") or "")
 
         doc = evaluate_document(
             raw_text,
             doc_id=doc_id,
-            audience=audience,
         )
         source_text = str(row.get("source_text") or "")
         meta: dict[str, Any] = {
@@ -1353,7 +1336,6 @@ def _load_side_by_side_data_from_jsonl(path: Path | str) -> dict[str, Any]:
             "model": str(row.get("model_name") or model_label),
             "task_id": task_id,
             "task_type": str(row.get("task_type") or ("revision" if source_text.strip() else "generation")),
-            "pair_group": str(row.get("pair_group") or ""),
             "trial": trial,
             "prompt": str(row.get("prompt") or ""),
             "text": raw_text,
@@ -1920,9 +1902,6 @@ def create_web_app(leaderboard_path: str | Path = DEFAULT_LEADERBOARD_PATH) -> N
                         corpus = await asyncio.to_thread(
                             _evaluate_multi_text,
                             check_input.value,
-                            "",
-                            c_judge_ctrl["provider_select"].value,
-                            "",
                             j_cfg,
                             max_workers=DEFAULT_MAX_WORKERS,
                             progress_callback=check_tracker.update,
@@ -2054,7 +2033,6 @@ def create_web_app(leaderboard_path: str | Path = DEFAULT_LEADERBOARD_PATH) -> N
                             _run_compare_evaluation,
                             cmp_a.value,
                             cmp_b.value,
-                            "",
                             jcfg,
                             check_meaning_preservation=bool(cmp_revision.value),
                             progress_callback=cmp_tracker.update,

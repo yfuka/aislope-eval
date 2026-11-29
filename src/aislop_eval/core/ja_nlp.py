@@ -50,8 +50,6 @@ _KATAKANA_WORD_RE = re.compile(r"[\u30A1-\u30F6][\u30A1-\u30F6ー]{2,}")
 _REDUNDANT_EN_GLOSS_RE = re.compile(
     r"[\u3040-\u30FF\u4E00-\u9FFF]{2,}\s*[（(]\s*([A-Z][a-z]{3,}(?:\s+[A-Za-z][a-z]{2,}){0,3})\s*[）)]"
 )
-_EN_HEADING_RE = re.compile(r"^[A-Za-z][A-Za-z0-9\s\-/:]{2,}$")
-_JA_CHAR_RE = re.compile(r"[\u3040-\u30FF\u4E00-\u9FFF]")
 _ORTHO_VARIANT_GROUPS: tuple[tuple[str, ...], ...] = (
     ("行う", "行なう"),
     ("できる", "出来る"),

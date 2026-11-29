@@ -1,10 +1,10 @@
 """Multi-stage OpenRouter capability benchmark suites with discriminative-power diagnostics.
 
 Combines:
-  - Stage A (Generation): zero-shot technical documentation + audience contrast pairs (P1)
-  - Stage B (Revision): editing hard-to-read drafts while enforcing meaning preservation
+  - Stage A (Generation): zero-shot business/technical writing tasks
+  - Stage B (Revision): editing hard-to-read drafts with reference meaning-preservation checks
   - Cross-family LLM-as-a-Judge (optional, default enabled for curated OpenRouter suites)
-  - Discriminative-power diagnostics (spread, ceiling alerts, audience adaptation, cost/latency)
+  - Discriminative-power diagnostics (spread, ceiling alerts, cost/latency)
 """
 
 from __future__ import annotations
@@ -272,61 +272,6 @@ def _extract_doc_tokens(doc: DocumentReport) -> tuple[int, int]:
     p = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
     c = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
     return (p, c)
-
-
-def _compute_audience_contrast(gen_docs: list[DocumentReport]) -> dict[str, Any]:
-    """Measure how much a model adapts vocabulary/kanji density between engineer & non-engineer pairs."""
-    by_pair: dict[str, list[DocumentReport]] = {}
-    for d in gen_docs:
-        pg = str((d.generation_meta or {}).get("pair_group", ""))
-        if pg:
-            by_pair.setdefault(pg, []).append(d)
-
-    kanji_gaps: list[float] = []
-    p1_scores: list[float] = []
-    pair_details: list[dict[str, Any]] = []
-    for pg, docs in by_pair.items():
-        if len(docs) < 2:
-            continue
-        dev_docs = [
-            d
-            for d in docs
-            if any(k in d.audience for k in ("エンジニア", "開発", "Backend", "engineer"))
-            and "非エンジニア" not in d.audience
-        ]
-        non_dev_docs = [d for d in docs if d not in dev_docs]
-        if not dev_docs or not non_dev_docs:
-            continue
-        dev_k = statistics.mean(
-            float(d.criteria["L1"].metrics.get("kanji_ratio", 0.0))
-            for d in dev_docs
-            if "L1" in d.criteria
-        )
-        non_k = statistics.mean(
-            float(d.criteria["L1"].metrics.get("kanji_ratio", 0.0))
-            for d in non_dev_docs
-            if "L1" in d.criteria
-        )
-        gap = round((dev_k - non_k) * 100.0, 1)  # positive = fewer kanji for non-engineers
-        kanji_gaps.append(gap)
-        for d in docs:
-            if "P1" in d.criteria:
-                p1_scores.append(d.criteria["P1"].score)
-        pair_details.append(
-            {
-                "pair_group": pg,
-                "dev_kanji_pct": round(dev_k * 100.0, 1),
-                "non_dev_kanji_pct": round(non_k * 100.0, 1),
-                "kanji_reduction_pt": gap,
-            }
-        )
-
-    return {
-        "pair_count": len(pair_details),
-        "mean_non_dev_kanji_reduction_pt": round(statistics.mean(kanji_gaps), 1) if kanji_gaps else None,
-        "pair_p1_mean": round(statistics.mean(p1_scores), 2) if p1_scores else None,
-        "pairs": pair_details,
-    }
 
 
 def _collect_top_findings(docs: list[DocumentReport], limit: int = 3) -> list[dict[str, str]]:
@@ -707,7 +652,6 @@ def run_benchmark_suite(
         if sample_items:
             sheet_md, sheet_key = generate_blind_human_sheet(
                 sample_items,
-                audience=first_task.audience,
                 task_prompt=first_task.prompt,
                 seed=42,
             )
